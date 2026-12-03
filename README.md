@@ -1,23 +1,35 @@
 # Искра Apps SDK
 
-SDK и CLI `@iskra/apps` для создания приложений Искры: Node.js 24, TypeScript,
+SDK и CLI `@iskra/apps` для создания приложений Искры: Node.js 24.15+ (ветка 24), npm 12.2.1, TypeScript,
 проверка viewer identity, служебный API, SQLite-примеры, оформление и сборка ZIP.
 
-Preview **0.1.4** добавляет развёртывание внешним агентом: проверенный ZIP,
-чтение статуса, смену доступа и структурированные ошибки. Пакет и SHA256
-доступны в [GitHub Releases](https://github.com/iskradevs/appsdk/releases).
-Публикация в npm оформляется отдельно.
+Preview **0.1.6** проверяет совместимость установки перед публикацией runtime
+и source ZIP. Пакет включает Node.js helper `@iskra/apps/deploy` и поддерживает
+вызов org API из приватного чата сотрудника.
+
+Возьмите проверенный tarball 0.1.6 или соберите его из ревизии, где
+`node/package.json` указывает версию 0.1.6. Когда выпуск опубликован, пакет и его
+SHA256 доступны на странице релизов. [GitHub Releases](https://github.com/iskradevs/appsdk/releases)
 
 ```bash
-npm install https://github.com/iskradevs/appsdk/releases/download/v0.1.4/iskra-apps-0.1.4.tgz
+npm init -y
+npm install /path/to/iskra-apps-0.1.6.tgz
 npx iskra-app init --name my-app --path ./my-app --layout form --style iskra
 npx iskra-app check --path ./my-app
 npx iskra-app pack --path ./my-app --output ./my-app.zip --closed
+npx iskra-app source-pack --path ./my-app --output ./my-app-source.zip
 ```
+
+Для установки по HTTPS-ссылке на tarball задайте в npm 12
+`allow-remote=root`. Настройка хранится в `.npmrc` проекта и применяется
+при последующих `npm install` и `npm ci`.
 
 Заготовки разделяют серверный запуск, маршруты, HTML экранов и данные на
 модули в `src/`; браузерный JavaScript хранится в `static/`. SDK собирает их
-в runtime ZIP во временном каталоге. `pack` и `publish` очищают сборку, поэтому
+в runtime ZIP во временном каталоге. `publish --path` автоматически готовит
+runtime и source ZIP, проверяет `/api/openapi.json` и отправляет пару.
+Для готовых архивов используйте `publish --bundle my-app.zip --source my-app-source.zip`.
+`pack` и `publish` очищают свои временные сборки, поэтому
 рабочий проект содержит одну авторскую копию исходников и `app.json`.
 Передайте своему агенту ссылку на этот README и
 [авторские инструкции](node/authoring/INSTRUCTIONS.md), чтобы он использовал
@@ -33,7 +45,7 @@ npx iskra-app pack --path ./my-app --output ./my-app.zip --closed
 входят в пакет. [Manifest schema](manifest/schema.json) — контракт публикуемого
 приложения.
 
-Для проверки из исходника:
+Проверьте исходники и соберите пакет из каталога `node` на нужной ревизии.
 
 ```bash
 git clone https://github.com/iskradevs/appsdk.git
@@ -47,3 +59,18 @@ npm pack
 ведётся в основном репозитории Искры; `SOURCE_REVISION` связывает публикацию с
 полным committed source SHA. Срок rollout указан отдельно в релизе платформы.
 MIT — [LICENSE](LICENSE).
+
+Минимальный серверный контракт публикации — required binary `bundle` и `source`
+в multipart schema выбранной create/version operation `/api/openapi.json`.
+Старая или недоступная установка даёт `source_contract_unavailable` до POST.
+Node.js helper импортируется из `@iskra/apps/deploy`; runtime — из `@iskra/apps`.
+Скачивание source через сессию доступно текущему профилю владельца; отдельного
+API-key source-read scope нет. Source ZIP до 2000 записей не гарантирует импорт
+в чат с лимитом 1000 файлов (обычно доступны 997). Native HTTP принимает каждый
+ZIP до 64 MiB; MCP — пару до 8 MiB decoded uploads и JSON arguments до 12 MiB.
+
+Автоматическая/закрытая сборка использует фиксированный контракт SDK вместо
+корневого/родительского tsconfig и package type. Авторские side effects
+сохраняются; directory metadata входит в `src`, ссылки через непакуемый корень
+или исключённые каталоги дают `source_project_incomplete`. Восстанавливайте
+source ZIP тем же SDK и `pack --closed`; детали — в [авторских инструкциях](node/authoring/INSTRUCTIONS.md).

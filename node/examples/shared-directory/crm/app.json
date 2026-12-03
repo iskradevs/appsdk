@@ -1,0 +1,9 @@
+{
+  "name": "shared-directory-crm",
+  "version": "1.0.0",
+  "entry": "server.js",
+  "health": true,
+  "access": "private",
+  "storage": { "kind": "sqlite" },
+  "api": { "kind": "openapi-3.1" }
+}

@@ -15,22 +15,39 @@ import {
   buildApp,
   packApp,
   PublicationFailedError,
-  publishApp,
+  publishApp as publishWithSource,
   scaffoldApp,
 } from "../dist/cli-core.js";
 import { APP_LAYOUTS } from "../dist/starter.js";
 import { authoringExample } from "./fixtures/authoring-example.mjs";
+
+import { publicationFixture, sourceContract } from "./fixtures/publication-contract.mjs";
+const publishApp = publicationFixture(publishWithSource);
 
 const sdkRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const execFileAsync = promisify(execFile);
 
 const layoutExamples = APP_LAYOUTS.map((id) => join("layouts", id));
 
-test("authoring examples are complete closed-set apps", async () => {
+// Inspect the builder's actual artifacts; authoringExample recompiles raw sources.
+async function builtApp(project, builder = buildApp, knownServerText = "/healthz") {
+  const manifest = JSON.parse(await readFile(join(project, "app.json"), "utf8"));
+  const expectedOutput = join(project, ".iskra-build");
+  const output = await builder(project, { closedDependencies: true });
+  assert.equal(output, expectedOutput);
+  assert.deepEqual(JSON.parse(await readFile(join(expectedOutput, "app.json"), "utf8")), manifest);
+  const server = await readFile(join(expectedOutput, "server.js"), "utf8");
+  assert.ok(server.length > 0, "build must emit nonempty server.js");
+  assert.ok(server.includes(knownServerText), `built server must retain known source text ${knownServerText}`);
+  return output;
+}
+
+test("authoring examples are complete closed-set apps", async (t) => {
   for (const name of ["minimal", "interactive", "stateful", ...layoutExamples]) {
     const root = await mkdtemp(join(tmpdir(), `iskra-sdk-example-${name.replaceAll(sep, "-")}-`));
+    t.after(() => rm(root, { recursive: true, force: true }));
     await cp(join(sdkRoot, "examples", name), root, { recursive: true });
-    await buildApp(root, { closedDependencies: true });
+    await builtApp(root);
   }
 });
 
@@ -40,7 +57,7 @@ test("init --layout copies the layout example under the new name and style", asy
   await scaffoldApp(root, { name: "crm", layout: "table", style: "strict" });
   const manifest = JSON.parse(await readFile(join(root, "app.json"), "utf8"));
   assert.equal(manifest.name, "crm");
-  await buildApp(root, { closedDependencies: true });
+  await builtApp(root);
   const fixture = await authoringExample(t, root);
   const response = await fixture.request();
   assert.equal(response.status, 200);
@@ -66,7 +83,7 @@ test("init without layout keeps the minimal scaffold wired to the viewer request
   await scaffoldApp(showcase, { name: "shiny", style: "showcase" });
   const showcaseFixture = await authoringExample(t, showcase);
   assert.match(await (await showcaseFixture.request()).text(), /data-style="showcase"/);
-  await buildApp(showcase, { closedDependencies: true });
+  await builtApp(showcase);
 });
 
 test("init rejects an unknown layout or style with the allowed list", async (t) => {
@@ -125,7 +142,7 @@ test("Stage F scenario fixture has two healthy versions and one exact failed pro
     assert.equal(manifest.access, "private");
     const project = join(buildsRoot, version);
     await cp(sourceProject, project, { recursive: true });
-    await buildApp(project, { closedDependencies: true });
+    await builtApp(project);
 
     const fixture = await authoringExample(t, project);
     const health = await fixture.health();
@@ -163,7 +180,7 @@ test("Stage F scenario fixture has two healthy versions and one exact failed pro
     }
     const hidden = stageFMessages(html, validURL, false);
     for (const frame of hidden.frames) frame();
-    assert.deepEqual(hidden.messages, [], "невидимый маркер не подтверждает отрисовку");
+    assert.deepEqual(hidden.messages, [], "fixture без прямоугольников не отправляет подтверждение");
     const noOpener = stageFMessages(html, validURL, true, false);
     for (const frame of noOpener.frames) frame();
     assert.deepEqual(noOpener.messages, [], "закрытый opener не получает подтверждение");
@@ -198,7 +215,7 @@ function stageFMessages(html, href, visible = true, hasOpener = true) {
   return { messages, frames };
 }
 
-test("CLI scaffolds, builds and deterministically packs a closed-set app", async (t) => {
+test("core scaffolds, builds and packs known deterministic app bytes", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "iskra-sdk-cli-"));
   const project = join(root, "notes");
   await scaffoldApp(project, { name: "notes" });
@@ -213,16 +230,31 @@ test("CLI scaffolds, builds and deterministically packs a closed-set app", async
   const stylesheet = await fixture.request("iskra.css");
   assert.equal(stylesheet.status, 200);
   assert.match(stylesheet.headers.get("content-type"), /text\/css/);
-  const buildDir = await buildApp(project, { closedDependencies: true });
+  const buildDir = await builtApp(project);
   const first = join(root, "first.zip");
   const second = join(root, "second.zip");
   await packApp(buildDir, first);
   await packApp(buildDir, second);
   assert.deepEqual(await readFile(first), await readFile(second));
+  await execFileAsync("unzip", ["-t", first]);
+  const entries = (await execFileAsync("unzip", ["-Z1", first])).stdout.trim().split("\n");
+  for (const name of ["app.json", "server.js"])
+    assert.equal(entries.filter((entry) => entry === name).length, 1, `runtime ZIP must contain one ${name}`);
+  const packedManifest = (await execFileAsync("unzip", ["-p", first, "app.json"])).stdout;
+  assert.ok(packedManifest.length > 0, "runtime ZIP must retain known app.json bytes");
+  assert.equal(packedManifest, await readFile(join(buildDir, "app.json"), "utf8"));
+  const packedApp = JSON.parse(packedManifest);
+  assert.equal(packedApp.name, "notes");
+  assert.equal(packedApp.version, "0.1.0");
+  assert.equal(packedApp.entry, "server.js");
+  const packedServer = (await execFileAsync("unzip", ["-p", first, "server.js"], { encoding: "buffer" })).stdout;
+  assert.ok(packedServer.byteLength > 0, "runtime ZIP must retain generated server bytes");
+  assert.deepEqual(packedServer, await readFile(join(buildDir, "server.js")));
 });
 
-test("closed build rejects every undeclared bare import", async () => {
+test("closed build rejects undeclared left-pad import", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "iskra-sdk-closed-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   await scaffoldApp(root, { name: "closed" });
   await writeFile(
     join(root, "src/server.ts"),
@@ -234,8 +266,9 @@ test("closed build rejects every undeclared bare import", async () => {
   );
 });
 
-test("closed build rejects an absolute import outside the project", async () => {
+test("closed build rejects an absolute import outside the project", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "iskra-sdk-closed-absolute-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   await scaffoldApp(root, { name: "closed-absolute" });
   const forbidden = join(sdkRoot, "node_modules", "ajv", "dist", "ajv.js");
   await writeFile(join(root, "src/server.ts"), `import ${JSON.stringify(forbidden)};`);
@@ -245,8 +278,9 @@ test("closed build rejects an absolute import outside the project", async () => 
   );
 });
 
-test("closed build rejects a relative import escaping the project", async () => {
+test("closed build rejects a relative import escaping the project", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "iskra-sdk-closed-relative-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   await scaffoldApp(root, { name: "closed-relative" });
   const forbidden = join(sdkRoot, "node_modules", "ajv", "dist", "ajv.js");
   let escaped = relative(join(root, "src"), forbidden).split(sep).join("/");
@@ -276,7 +310,7 @@ test("closed build accepts a project directory reached through a symlink", async
   t.after(() => rm(parent, { recursive: true, force: true }));
   await scaffoldApp(project, { name: "linked-project" });
   await symlink(project, projectLink, "dir");
-  await buildApp(projectLink, { closedDependencies: true });
+  await builtApp(projectLink);
 });
 
 for (const variant of ["extensionless", "directory-index", "directory-main", "node-modules-link"]) {
@@ -325,11 +359,11 @@ test("closed build accepts extensionless and directory imports within source roo
     join(project, "src", "server.ts"),
     'import { value } from "./folder"; console.log(value);',
   );
-  await buildApp(project, { closedDependencies: true });
+  await builtApp(project, buildApp, "allowed");
   assert.match(await readFile(join(project, ".iskra-build", "server.js"), "utf8"), /allowed/);
 });
 
-test("packed SDK builds with hoisted dependencies but keeps user imports closed", async (t) => {
+test("SDK installed from a release tarball keeps user imports closed", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "iskra-sdk-packed-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await writeFile(
@@ -341,7 +375,26 @@ test("packed SDK builds with hoisted dependencies but keeps user imports closed"
     ["pack", "--ignore-scripts", "--json", "--pack-destination", root],
     { cwd: sdkRoot },
   );
-  const [{ filename }] = JSON.parse(packed.stdout);
+  const { filename } = JSON.parse(packed.stdout)["@iskra/apps"];
+  const archive = await readFile(join(root, filename));
+  let releaseRequests = 0;
+  const release = createServer((_request, response) => {
+    releaseRequests++;
+    response.writeHead(200, { "content-type": "application/octet-stream" });
+    response.end(archive);
+  });
+  await new Promise((resolve) => release.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    release.closeAllConnections();
+    release.close();
+  });
+  const releaseURL = `http://127.0.0.1:${release.address().port}/${filename}`;
+  await assert.rejects(
+    () => execFileAsync("npm", ["install", "--ignore-scripts", "--no-audit", releaseURL], { cwd: root }),
+    (error) => error.code === 1 && /EALLOWREMOTE/.test(error.stderr),
+  );
+  assert.equal(releaseRequests, 0);
+  await execFileAsync("npm", ["config", "set", "--location=project", "allow-remote=root"], { cwd: root });
   // prefer-offline, а не offline: установка собранного пакета разрешает его
   // зависимости, то есть просит у реестра метаданные. Их не кладёт в кеш npm ci
   // — он берёт адреса из lock и качает только тарболы, — поэтому на раннере с
@@ -355,19 +408,25 @@ test("packed SDK builds with hoisted dependencies but keeps user imports closed"
       "--prefer-offline",
       "--no-audit",
       "--no-fund",
-      join(root, filename),
+      releaseURL,
     ],
+    { cwd: root },
+  );
+  assert.ok(releaseRequests > 0);
+  await execFileAsync(
+    "npm",
+    ["ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"],
     { cwd: root },
   );
   const installedCore = await import(
     pathToFileURL(join(root, "node_modules/@iskra/apps/dist/cli-core.js")).href
   );
   await installedCore.scaffoldApp(root, { name: "packed-sdk" });
-  await installedCore.buildApp(root, { closedDependencies: true });
+  await builtApp(root, installedCore.buildApp);
   // Макеты читаются из examples установленного пакета: путь от dist/cli-core.js.
   const layoutProject = join(root, "layout-project");
   await installedCore.scaffoldApp(layoutProject, { name: "packed-layout", layout: "wizard" });
-  await installedCore.buildApp(layoutProject, { closedDependencies: true });
+  await builtApp(layoutProject, installedCore.buildApp);
   const installedFixture = await authoringExample(t, layoutProject);
   assert.match(await (await installedFixture.request()).text(), /<title>packed-layout<\/title>/);
 
@@ -405,17 +464,33 @@ test("packed SDK builds with hoisted dependencies but keeps user imports closed"
   );
 });
 
-test("CLI publishes with apps:publish API key and polls renderer result", async () => {
+test("publication core sends paired bytes and API key over HTTP and polls renderer result", async (t) => {
   const requests = [];
   let polls = 0;
+  let multipart;
+  let multipartError;
   const server = createServer(async (request, response) => {
+    if (request.url === "/api/openapi.json") { response.end(JSON.stringify(sourceContract())); return; }
     requests.push({
       method: request.method,
       url: request.url,
       authorization: request.headers.authorization,
     });
-    for await (const _ of request) {
-      /* drain multipart */
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    if (request.method === "POST") {
+      try {
+        const form = await new Response(Buffer.concat(chunks), {
+          headers: { "content-type": request.headers["content-type"] },
+        }).formData();
+        multipart = {
+          names: [...form.keys()].sort(),
+          bundle: await form.get("bundle").text(),
+          source: await form.get("source").text(),
+        };
+      } catch (error) {
+        multipartError = error;
+      }
     }
     response.setHeader("content-type", "application/json");
     if (request.method === "POST") {
@@ -441,7 +516,9 @@ test("CLI publishes with apps:publish API key and polls renderer result", async 
     );
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  test.after(() => server.close());
+  t.after(() => new Promise((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  }));
   const address = server.address();
 
   const bundle = new Blob(["bundle"]);
@@ -452,6 +529,16 @@ test("CLI publishes with apps:publish API key and polls renderer result", async 
     timeoutMs: 1000,
   });
   assert.equal(result.state, "ready");
+  assert.equal(result.appId, "app-1");
+  assert.equal(result.version, "1.0.0");
+  assert.equal(result.activated, true);
+  assert.equal(multipartError, undefined, "known paired multipart must parse over HTTP");
+  assert.deepEqual(multipart, { names: ["bundle", "source"], bundle: "bundle", source: "author source" });
+  const posts = requests.filter((request) => request.method === "POST");
+  assert.equal(posts.length, 1, "accepted publication is sent once");
+  const statusReads = requests.filter((request) => request.method === "GET");
+  assert.ok(statusReads.length >= 2, "pending publication must reach the later terminal response");
+  assert.ok(statusReads.every((request) => request.url === "/api/v1/apps/app-1?version=1.0.0"));
   assert.equal(requests[0].url, "/api/v1/apps?activate=true");
   assert.ok(requests.every((request) => request.authorization === "Bearer isk_secret"));
 });
@@ -577,6 +664,8 @@ test("CLI retains caller activation intent for a legacy null outcome", async () 
 
 test("CLI timeout after acceptance returns durable probing identifiers", async () => {
   let calls = 0;
+  let pollSignal;
+  let pollAborted = false;
   const fetch = async (_url, init) => {
     calls += 1;
     if (calls === 1) {
@@ -585,18 +674,31 @@ test("CLI timeout after acceptance returns durable probing identifiers", async (
         { status: 202 },
       );
     }
+    pollSignal = init.signal;
+    assert.ok(pollSignal instanceof AbortSignal);
     return await new Promise((_resolve, reject) => {
-      init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+      pollSignal.addEventListener("abort", () => {
+        pollAborted = true;
+        reject(pollSignal.reason);
+      }, { once: true });
     });
   };
 
-  const result = await publishApp(new Blob(["bundle"]), {
-    apiUrl: "http://iskra.invalid",
-    apiKey: "isk_secret",
-    pollIntervalMs: 1,
-    timeoutMs: 20,
-    fetch,
-  });
+  const keepAlive = setTimeout(() => {}, 1000);
+  let result;
+  try {
+    result = await publishApp(new Blob(["bundle"]), {
+      apiUrl: "http://iskra.invalid",
+      apiKey: "isk_secret",
+      pollIntervalMs: 1,
+      timeoutMs: 100,
+      fetch,
+    });
+  } finally {
+    clearTimeout(keepAlive);
+  }
+  assert.equal(pollAborted, true, "accepted publication reached an aborted poll");
+  assert.equal(pollSignal.aborted, true);
   assert.deepEqual(result, {
     appId: "app-durable",
     version: "3.0.0",
@@ -682,8 +784,9 @@ test("CLI preserves activation outcome after a newer version becomes current", a
   });
 });
 
-test("CLI reports top-level problem+json code", async () => {
+test("CLI reports top-level problem+json code", async (t) => {
   const server = createServer(async (request, response) => {
+    if (request.url === "/api/openapi.json") { response.end(JSON.stringify(sourceContract())); return; }
     for await (const _ of request) {
       /* drain multipart */
     }
@@ -694,7 +797,9 @@ test("CLI reports top-level problem+json code", async () => {
     );
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  test.after(() => server.close());
+  t.after(() => new Promise((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  }));
   const address = server.address();
 
   await assert.rejects(
@@ -810,7 +915,7 @@ test("CLI treats a 4xx poll response as fatal without retries", async () => {
   assert.equal(calls, 2);
 });
 
-test("CLI rejects unknown flags on every subcommand", async () => {
+test("CLI rejects unknown flags on authoring and publishing subcommands", async () => {
   const cli = join(sdkRoot, "dist", "cli.js");
   const cases = [
     ["init", "--nam", "notes"],
@@ -836,6 +941,7 @@ test("CLI rejects unknown flags on every subcommand", async () => {
 
 test("CLI publish prints durable identity when the probe fails", async (t) => {
   const server = createServer(async (request, response) => {
+    if (request.url === "/api/openapi.json") { response.end(JSON.stringify(sourceContract())); return; }
     for await (const _ of request) {
       /* drain multipart */
     }
@@ -888,23 +994,33 @@ test("CLI publish prints durable identity when the probe fails", async (t) => {
 
 test("CLI bounds the initial publication request with the terminal deadline", async () => {
   let receivedSignal = false;
+  let aborted = false;
   const hangingFetch = async (_url, init) => {
     receivedSignal = init.signal instanceof AbortSignal;
     return await new Promise((_resolve, reject) => {
-      init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+      init.signal.addEventListener("abort", () => {
+        aborted = true;
+        reject(init.signal.reason);
+      }, { once: true });
     });
   };
 
-  await assert.rejects(
-    publishApp(new Blob(["bundle"]), {
-      apiUrl: "http://iskra.invalid",
-      apiKey: "isk_secret",
-      timeoutMs: 20,
-      fetch: hangingFetch,
-    }),
-    /не завершилась за отведённое время/,
-  );
+  const keepAlive = setTimeout(() => {}, 1000);
+  try {
+    await assert.rejects(
+      publishApp(new Blob(["bundle"]), {
+        apiUrl: "http://iskra.invalid",
+        apiKey: "isk_secret",
+        timeoutMs: 100,
+        fetch: hangingFetch,
+      }),
+      /не завершилась за отведённое время/,
+    );
+  } finally {
+    clearTimeout(keepAlive);
+  }
   assert.equal(receivedSignal, true);
+  assert.equal(aborted, true, "initial POST reached its native abort signal");
 });
 
 test("packed SDK public types compile in a bare consumer without Node ambient types", async (t) => {
@@ -919,7 +1035,7 @@ test("packed SDK public types compile in a bare consumer without Node ambient ty
     ["pack", "--json", "--ignore-scripts", "--pack-destination", artifacts],
     { cwd: sdkRoot },
   );
-  const [{ filename }] = JSON.parse(stdout);
+  const { filename } = JSON.parse(stdout)["@iskra/apps"];
   await writeFile(
     join(consumer, "package.json"),
     JSON.stringify({
@@ -940,7 +1056,11 @@ test("packed SDK public types compile in a bare consumer without Node ambient ty
   await writeFile(
     join(consumer, "consumer.ts"),
     `
-import { IskraAPIError, appBasePath, appDataPath, type IskraAPIErrorMetadata } from "@iskra/apps";
+import { IskraAPIError, appBasePath, appDataPath, openAppApiDatabase, type AppApiDatabase, type AppApiMountOptions, type IskraAPIErrorMetadata } from "@iskra/apps";
+import { publishApp, type PublishOptions } from "@iskra/apps/deploy";
+const deployOptions: PublishOptions = { apiUrl: "https://iskra.test", apiKey: "isk_test" };
+const publish: () => Promise<unknown> = () => publishApp(new Blob(["r"]), new Blob(["s"]), deployOptions);
+void publish;
 const metadata: IskraAPIErrorMetadata = { title: "Busy", detail: "", requestId: "req", retryAfter: "5" };
 const old: Error = new IskraAPIError(400, "invalid", "Invalid");
 const current = new IskraAPIError(503, "busy", "Busy", metadata);
@@ -949,6 +1069,23 @@ const env = Object.freeze({ APP_BASE_PATH: "/notes/", DATA_DIR: "/data" });
 const basePath: string = appBasePath(env);
 const dataPath: string = appDataPath("notes.sqlite", env);
 void [old, requestId, basePath, dataPath];
+const database: AppApiDatabase = openAppApiDatabase(new TextEncoder().encode(":memory:"), {
+  timeout: 1000,
+  enableForeignKeyConstraints: true,
+  readBigInts: true,
+  open: true,
+  returnArrays: false,
+});
+const mountOptions: AppApiMountOptions = { database };
+database.exec("CREATE TABLE example (value BLOB)");
+const statement = database.prepare("SELECT value FROM example WHERE value = ?");
+const first = statement.get(new Uint8Array([1]));
+const cell: string | number | bigint | Uint8Array | null | undefined = first?.value;
+const rows = statement.all({ value: new DataView(new ArrayBuffer(2)) });
+const changes: number | bigint = statement.run({ value: 1n }).changes;
+const inTransaction: boolean = database.isTransaction;
+database.close();
+void [mountOptions, cell, rows, changes, inTransaction];
 `,
   );
   await writeFile(
@@ -963,10 +1100,78 @@ void [old, requestId, basePath, dataPath];
         types: [],
         noEmit: true,
       },
-      files: ["consumer.ts"],
+      include: ["*.ts"],
     }),
   );
   await execFileAsync("npx", ["--no-install", "tsc", "--project", "tsconfig.json"], {
     cwd: consumer,
   });
+  await writeFile(join(consumer, "consumer.ts"), `
+import { publishApp } from "@iskra/apps/deploy";
+publishApp(new Blob(["runtime"]), { apiUrl: "https://iskra.test", apiKey: "isk_test" });
+`);
+  const invalidAppApiTypes = {
+    authorizer: 'openAppApiDatabase(":memory:").setAuthorizer(() => 0);',
+    bindings: 'openAppApiDatabase(":memory:").prepare("SELECT ?").run({ value: true });',
+    output: 'const value: boolean = openAppApiDatabase(":memory:").prepare("SELECT 1 AS value").get()!.value;',
+    timeout: 'openAppApiDatabase(":memory:", { timeout: "slow" });',
+    arrays: 'const options = { timeout: 100, returnArrays: true }; openAppApiDatabase(":memory:", options);',
+    closed: 'const options = { timeout: 100, open: false }; openAppApiDatabase(":memory:", options);',
+  };
+  for (const [name, source] of Object.entries(invalidAppApiTypes)) {
+    await writeFile(join(consumer, `invalid-${name}.ts`), `import { openAppApiDatabase } from "@iskra/apps";\n${source}\n`);
+  }
+  await assert.rejects(
+    execFileAsync("npx", ["--no-install", "tsc", "--project", "tsconfig.json"], { cwd: consumer }),
+    (error) => {
+      assert.match(error.stdout + error.stderr, /TS2554: Expected 3 arguments, but got 2/);
+      for (const name of Object.keys(invalidAppApiTypes)) {
+        assert.match(error.stdout + error.stderr, new RegExp(`invalid-${name}\\.ts\\(.*\\): error TS`));
+      }
+      return true;
+    },
+  );
+});
+
+test("installed tarball exposes deploy helper and runtime import excludes build-only dependencies", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "iskra-sdk-public-deploy-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { stdout } = await execFileAsync("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", root], { cwd: sdkRoot });
+  const { filename } = JSON.parse(stdout)["@iskra/apps"];
+  await writeFile(join(root, "package.json"), '{"name":"sdk-public-deploy-consumer","version":"1.0.0","private":true,"type":"module"}');
+  await execFileAsync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", join(root, filename)], { cwd: root });
+  await writeFile(join(root, "runtime.mjs"), `
+import { registerHooks } from "node:module";
+registerHooks({ resolve(specifier, context, next) {
+  if (["esbuild", "yazl", "typescript"].includes(specifier)) throw new Error("runtime loaded build dependency: " + specifier);
+  return next(specifier, context);
+} });
+await import("@iskra/apps");
+`);
+  await execFileAsync(process.execPath, [join(root, "runtime.mjs")]);
+  await writeFile(join(root, "deploy.mjs"), `
+import assert from "node:assert/strict";
+import { publishApp } from "@iskra/apps/deploy";
+const schema = ${JSON.stringify(sourceContract())};
+const calls = [];
+const fetch = async (url, init) => {
+  calls.push({ url, init });
+  if (url.endsWith("/api/openapi.json")) return Response.json(schema);
+  assert.deepEqual([...init.body.keys()], ["bundle", "source"]);
+  assert.equal(await init.body.get("bundle").text(), "exact runtime");
+  assert.equal(await init.body.get("source").text(), "exact source");
+  return Response.json({ id: "notes", version: "1.0.0", state: "ready", activated: true }, { status: 201 });
+};
+const options = { apiUrl: "https://configured.test", apiKey: "isk_test", fetch };
+const result = await publishApp(new Blob(["exact runtime"]), new Blob(["exact source"]), options);
+assert.equal(result.appId, "notes");
+assert.deepEqual(calls.map(({url}) => url), ["https://configured.test/api/openapi.json", "https://configured.test/api/v1/apps?activate=true"]);
+await assert.rejects(publishApp(new Blob(["r"]), undefined, options), { code: "source_required" });
+assert.equal(calls.length, 2);
+schema.components.schemas.Pair.required = ["bundle"];
+await assert.rejects(publishApp(new Blob(["r"]), new Blob(["s"]), options), { code: "source_contract_unavailable" });
+assert.equal(calls.length, 3);
+assert.equal(calls[2].init.method, "GET");
+`);
+  await execFileAsync(process.execPath, [join(root, "deploy.mjs")]);
 });

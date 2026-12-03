@@ -60,6 +60,20 @@ export const manifestSchema = {
         }
       }
     },
+    "api": {
+      "description": "Подключение AppBridge: SDK публикует описание и защищённые обработчики внутреннего API.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "openapi-3.1"
+        }
+      }
+    },
     "secrets": {
       "description": "Декларация секретных слотов приложения.",
       "type": "array",

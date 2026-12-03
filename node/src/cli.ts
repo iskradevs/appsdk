@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { resolve } from "node:path";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 import {
   AppAPIError,
@@ -9,13 +11,14 @@ import {
   checkApp,
   getAppStatus,
   packProject,
+  packProjectPair,
+  packProjectSource,
   PublicationFailedError,
   PublicationUnknownError,
   publishApp,
   scaffoldApp,
   updateAppAccess,
 } from "./cli-core.js";
-import { packSourceArchive } from "./source-archive.js";
 import { APP_LAYOUTS, APP_STYLES } from "./starter.js";
 
 const INIT_USAGE = `iskra-app init --name <slug> [--layout ${APP_LAYOUTS.join("|")}] [--style ${APP_STYLES.join("|")}]`;
@@ -64,7 +67,7 @@ async function main(): Promise<void> {
     case "source-pack": {
       const parsed = parseArgs(command, args, ["--path", "--output"], []);
       const path = pathOf(parsed);
-      const output = await packSourceArchive(
+      const output = await packProjectSource(
         path,
         resolve(parsed.values.get("--output") ?? `${path}-source.zip`),
       );
@@ -75,32 +78,42 @@ async function main(): Promise<void> {
       const parsed = parseArgs(
         command,
         args,
-        ["--path", "--api-url", "--output", "--app-id", "--bundle"],
+        ["--path", "--api-url", "--output", "--app-id", "--bundle", "--source"],
         ["--closed", "--no-activate"],
       );
       const bundle = parsed.values.get("--bundle");
+      const source = parsed.values.get("--source");
       if (bundle !== undefined) {
         const conflicts = ["--path", "--output"].filter((flag) => parsed.values.has(flag));
         if (parsed.switches.has("--closed")) conflicts.push("--closed");
         if (conflicts.length) throw new Error(`--bundle несовместим с ${conflicts.join(", ")}`);
         if (!bundle) throw new Error("--bundle требует путь ZIP");
+        if (!source) throw new AppAPIError("source_required: --bundle требует --source <source.zip>", { code: "source_required" });
+      } else if (source !== undefined) {
+        throw new Error("--source применяется к --bundle; --path автоматически готовит исходники проекта");
       }
       const credentials = apiOptions(command, parsed);
-      let output: string;
-      if (bundle !== undefined) {
-        output = resolve(bundle);
-      } else {
-        const path = pathOf(parsed);
-        output = resolve(parsed.values.get("--output") ?? `${path}.zip`);
-        await packProject(path, output, { closedDependencies: closedBuild(parsed) });
-      }
       const appId = parsed.values.get("--app-id");
-      const result = await publishApp(output, {
+      const options = {
         ...credentials,
         ...(appId ? { appId } : {}),
         activate: !parsed.switches.has("--no-activate"),
-      });
-      writeJSON(result);
+      };
+      if (bundle !== undefined) {
+        writeJSON(await publishApp(resolve(bundle), resolve(source!), options));
+      } else {
+        const temporary = await mkdtemp(join(tmpdir(), "iskra-app-publish-"));
+        try {
+          const output = join(temporary, "runtime.zip");
+          const sourceOutput = join(temporary, "source.zip");
+          await packProjectPair(pathOf(parsed), output, sourceOutput, { closedDependencies: closedBuild(parsed) });
+          const savedOutput = parsed.values.get("--output");
+          if (savedOutput !== undefined) await copyFile(output, resolve(savedOutput));
+          writeJSON(await publishApp(output, sourceOutput, options));
+        } finally {
+          await rm(temporary, { recursive: true, force: true });
+        }
+      }
       break;
     }
     case "status": {

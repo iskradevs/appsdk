@@ -1,0 +1,240 @@
+[
+  {
+    "name": "root-page-boundary",
+    "valid": true,
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 100
+    }
+  },
+  {
+    "name": "root-bound-number-spelling",
+    "valid": true,
+    "schema": {
+      "type": "array",
+      "maxItems": 1e2
+    }
+  },
+  {
+    "name": "empty-page",
+    "valid": true,
+    "schema": {
+      "type": "array",
+      "maxItems": 0
+    }
+  },
+  {
+    "name": "missing-root-bound",
+    "valid": false,
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  {
+    "name": "root-bound-too-large",
+    "valid": false,
+    "schema": {
+      "type": "array",
+      "maxItems": 101
+    }
+  },
+  {
+    "name": "nested-property-bound",
+    "valid": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "rows": {
+          "type": "array",
+          "maxItems": 100
+        }
+      }
+    }
+  },
+  {
+    "name": "missing-nested-property-bound",
+    "valid": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "rows": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "nested-items-bound-too-large",
+    "valid": false,
+    "schema": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "array",
+        "maxItems": 101
+      }
+    }
+  },
+  {
+    "name": "additional-property-missing-bound",
+    "valid": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array"
+      }
+    }
+  },
+  {
+    "name": "nullable-array-boundary",
+    "valid": true,
+    "schema": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "maxItems": 100
+    }
+  },
+  {
+    "name": "nullable-array-missing-bound",
+    "valid": false,
+    "schema": {
+      "type": [
+        "null",
+        "array"
+      ]
+    }
+  },
+  {
+    "name": "ref-page-boundary",
+    "valid": true,
+    "schema": {
+      "$ref": "#/components/schemas/Page"
+    },
+    "models": {
+      "Page": {
+        "type": "array",
+        "maxItems": 100
+      }
+    }
+  },
+  {
+    "name": "ref-page-missing-bound",
+    "valid": false,
+    "schema": {
+      "$ref": "#/components/schemas/Page"
+    },
+    "models": {
+      "Page": {
+        "type": "array"
+      }
+    }
+  },
+  {
+    "name": "ref-sibling-does-not-replace-model-bound",
+    "valid": false,
+    "schema": {
+      "$ref": "#/components/schemas/Page",
+      "maxItems": 100
+    },
+    "models": {
+      "Page": {
+        "type": "array"
+      }
+    }
+  },
+  {
+    "name": "shared-ref-dag",
+    "valid": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "first": {
+          "$ref": "#/components/schemas/Page"
+        },
+        "second": {
+          "$ref": "#/components/schemas/Page"
+        }
+      }
+    },
+    "models": {
+      "Page": {
+        "type": "array",
+        "maxItems": 100,
+        "items": {
+          "$ref": "#/components/schemas/Item"
+        }
+      },
+      "Item": {
+        "type": "object"
+      }
+    }
+  },
+  {
+    "name": "shared-ref-dag-unbounded-leaf",
+    "valid": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "first": {
+          "$ref": "#/components/schemas/Page"
+        },
+        "second": {
+          "$ref": "#/components/schemas/Page"
+        }
+      }
+    },
+    "models": {
+      "Page": {
+        "type": "array",
+        "maxItems": 100,
+        "items": {
+          "$ref": "#/components/schemas/Item"
+        }
+      },
+      "Item": {
+        "type": "array"
+      }
+    }
+  },
+  {
+    "name": "unused-unbounded-model",
+    "valid": true,
+    "schema": {
+      "type": "null"
+    },
+    "models": {
+      "Unused": {
+        "type": "array"
+      }
+    }
+  },
+  {
+    "name": "open-object-runtime-bound",
+    "valid": true,
+    "schema": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "boolean-runtime-bound",
+    "valid": true,
+    "schema": true
+  },
+  {
+    "name": "untyped-items-runtime-bound",
+    "valid": true,
+    "schema": {
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+]

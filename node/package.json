@@ -1,15 +1,23 @@
 {
   "name": "@iskra/apps",
-  "version": "0.1.4",
+  "version": "0.1.6",
   "description": "SDK и CLI приложений Искры",
   "type": "module",
+  "packageManager": "npm@12.2.1",
   "engines": {
-    "node": ">=24.0.0 <25"
+    "node": ">=24.15.0 <25",
+    "npm": "12.2.1"
   },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./deploy": {
+      "types": "./dist/deploy.d.ts",
+      "node": {
+        "import": "./dist/deploy.js"
+      }
     }
   },
   "bin": {
@@ -26,28 +34,33 @@
   "scripts": {
     "sync:manifest": "node scripts/sync-manifest.mjs",
     "check:manifest": "node scripts/sync-manifest.mjs --check",
+    "sync:app-api": "node scripts/sync-app-api.mjs",
+    "check:app-api": "node scripts/sync-app-api.mjs --check",
     "sync:styles": "node scripts/sync-styles.mjs",
     "check:styles": "node scripts/sync-styles.mjs --check",
-    "build": "npm run sync:manifest && npm run sync:styles && tsc -p tsconfig.json",
-    "build:check": "npm run check:manifest && npm run check:styles && tsc -p tsconfig.json",
+    "build": "npm run sync:manifest && npm run sync:app-api && npm run sync:styles && tsc -p tsconfig.json",
+    "build:check": "npm run check:manifest && npm run check:app-api && npm run check:styles && tsc -p tsconfig.json",
     "test": "npm run build:check && node --test test/*.test.mjs",
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@hono/node-server": "1.19.17",
+    "@hono/node-server": "2.1.6",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
-    "esbuild": "0.25.8",
-    "hono": "4.13.8",
-    "jose": "6.1.0",
-    "typescript": "5.9.2",
+    "esbuild": "0.28.2",
+    "hono": "4.13.18",
+    "jose": "6.2.13",
+    "typescript": "6.0.3",
     "yazl": "3.3.1",
-    "zod": "4.0.17"
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/node": "24.2.1",
-    "@types/yazl": "3.3.0",
-    "json-schema-to-typescript": "15.0.4"
+    "@types/node": "24.19.2",
+    "@types/yazl": "3.3.1",
+    "json-schema-to-typescript": "16.0.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "allowScripts": {
+    "esbuild": true
+  }
 }

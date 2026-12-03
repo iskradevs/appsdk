@@ -19,7 +19,16 @@ export interface VerifyViewerOptions {
   readonly apiUrl?: string;
 }
 
+export type AppIdentity = ({readonly kind: "viewer"} & ViewerIdentity) | {readonly kind: "guest"; readonly subject: string};
+
 export async function verifyViewerIdentity(token: string, options: VerifyViewerOptions): Promise<ViewerIdentity> {
+  const identity = await verifyAppIdentity(token, options);
+  if (identity.kind !== "viewer") throw new Error("identity требует профиль зрителя");
+  const {kind: _kind, ...viewer} = identity;
+  return viewer;
+}
+
+export async function verifyAppIdentity(token: string, options: VerifyViewerOptions): Promise<AppIdentity> {
   if (!uuidPattern.test(options.appId)) {
     throw new Error("appId должен быть UUID");
   }
@@ -37,7 +46,7 @@ export async function verifyViewerIdentity(token: string, options: VerifyViewerO
     audience: options.appId,
     clockTolerance: 30,
     maxTokenAge: "5m",
-    requiredClaims: ["iat", "exp", "sub", "sid", "name", "org"],
+    requiredClaims: ["iat", "exp", "sub"],
   });
   if (protectedHeader.alg !== "EdDSA" || !Array.isArray(payload.aud) || payload.aud.length !== 1) {
     throw new Error("viewer JWT audience обязана содержать ровно одно приложение");
@@ -45,6 +54,11 @@ export async function verifyViewerIdentity(token: string, options: VerifyViewerO
   if (typeof payload.sub !== "string" || !uuidPattern.test(payload.sub)) {
     throw new Error("viewer JWT содержит невалидный sub");
   }
+  if (typeof payload.iat !== "number" || typeof payload.exp !== "number" || payload.exp <= payload.iat || payload.exp - payload.iat > 300) {
+    throw new Error("identity JWT содержит недопустимое окно жизни");
+  }
+  if (payload.actor_kind === "guest") return {kind:"guest",subject:payload.sub};
+  if (payload.actor_kind !== undefined && payload.actor_kind !== "viewer") throw new Error("identity JWT содержит неизвестного инициатора");
   const sid = payload.sid;
   if (typeof sid !== "string" || !uuidPattern.test(sid)) {
     throw new Error("viewer JWT содержит невалидный sid");
@@ -59,7 +73,7 @@ export async function verifyViewerIdentity(token: string, options: VerifyViewerO
   if (typeof payload.iat !== "number" || typeof payload.exp !== "number" || payload.exp <= payload.iat || payload.exp - payload.iat > 300) {
     throw new Error("viewer JWT содержит недопустимое окно жизни");
   }
-  return { profileId: payload.sub, sessionId: sid, organizationId: org, displayName: payload.name };
+  return { kind: "viewer", profileId: payload.sub, sessionId: sid, organizationId: org, displayName: payload.name };
 }
 
 function trimURL(value: string): string {

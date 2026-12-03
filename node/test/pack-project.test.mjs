@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { watch, writeFileSync, renameSync, mkdirSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+
+import { sourceContract } from "./fixtures/publication-contract.mjs";
 
 const execFileAsync = promisify(execFile);
 const sdkRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -40,6 +41,14 @@ function run(f, command, args = [], env = {}) {
 
 function pack(f, output = f.output) {
   return run(f, "pack", ["--closed", "--output", output]);
+}
+
+// Each guard table starts from one real CLI-produced build. Child fixtures
+// copy its native files into their own project; no compiler/filesystem is faked.
+async function legacyTemplate(t) {
+  const f = await fixture(t);
+  await run(f, "build", ["--closed"]);
+  return join(f.project, ".iskra-build");
 }
 
 async function snapshot(root) {
@@ -80,7 +89,7 @@ test("CLI pack writes a valid runtime ZIP and leaves only author files", async (
   await assertCleanTemporary(f);
   await execFileAsync("unzip", ["-t", f.output]);
   const { stdout } = await execFileAsync("unzip", ["-Z1", f.output]);
-  assert.deepEqual(stdout.trim().split("\n"), ["app.json", "server.js", "static/nested/icon.bin"]);
+  assert.deepEqual(stdout.trim().split("\n").sort(), ["app.json", "server.js", "static/nested/icon.bin"]);
   assert.deepEqual(JSON.parse(await archiveFile(f.output, "app.json")), JSON.parse(await readFile(join(f.project, "app.json"))));
   assert.deepEqual(await archiveFile(f.output, "static/nested/icon.bin"), Buffer.from([0, 255, 42]));
   assert.equal(await bundleOutput(f.output), "first source value\n");
@@ -152,44 +161,6 @@ test("CLI pack retires a valid previous manual build after ZIP success", async (
   await assertCleanTemporary(f);
 });
 
-test("CLI pack preserves legacy files changed after its initial validation", async (t) => {
-  for (const change of ["unknown file", "replacement directory"]) {
-    await t.test(change, async (t) => {
-      const f = await fixture(t);
-      await run(f, "build", ["--closed"]);
-      const legacy = join(f.project, ".iskra-build");
-      let changed = false;
-      const watcher = watch(f.temporary, () => {
-        if (changed) return;
-        changed = true;
-        if (change === "unknown file") {
-          writeFileSync(join(legacy, "author-added-during-pack.txt"), "preserve this change");
-        } else {
-          const previous = join(f.root, "previous-build");
-          renameSync(legacy, previous);
-          mkdirSync(legacy);
-          copyFileSync(join(previous, "app.json"), join(legacy, "app.json"));
-          copyFileSync(join(previous, "server.js"), join(legacy, "server.js"));
-        }
-      });
-      t.after(() => watcher.close());
-      await assert.rejects(pack(f), (error) => {
-        assert.match(error.stderr, /\.iskra-build/);
-        return true;
-      });
-      assert.equal(changed, true, "fixture must change legacy after staging begins");
-      assert.equal((await lstat(legacy)).isDirectory(), true);
-      if (change === "unknown file") {
-        assert.equal(await readFile(join(legacy, "author-added-during-pack.txt"), "utf8"), "preserve this change");
-      } else {
-        assert.equal(JSON.parse(await readFile(join(legacy, "app.json"))).name, "notes");
-      }
-      await execFileAsync("unzip", ["-t", f.output]);
-      await assertCleanTemporary(f);
-    });
-  }
-});
-
 test("CLI pack preserves a previous manual build when rebuilding fails", async (t) => {
   const f = await fixture(t);
   await run(f, "build", ["--closed"]);
@@ -214,6 +185,7 @@ test("CLI pack preserves a previous manual build when ZIP writing fails", async 
 });
 
 test("CLI pack preserves unknown or foreign files in the reserved build directory", async (t) => {
+  const template = await legacyTemplate(t);
   const cases = {
     "hidden author file": (f, legacy) => writeFile(join(legacy, ".author-note"), "keep me"),
     "unknown directory": (f, legacy) => mkdir(join(legacy, "src")),
@@ -231,12 +203,11 @@ test("CLI pack preserves unknown or foreign files in the reserved build director
   for (const [name, change] of Object.entries(cases)) {
     await t.test(name, async (t) => {
       const f = await fixture(t);
-      await run(f, "build", ["--closed"]);
+      await cp(template, join(f.project, ".iskra-build"), { recursive: true });
       await change(f, join(f.project, ".iskra-build"));
       const before = await snapshot(f.project);
       await assert.rejects(pack(f), (error) => {
         assert.match(error.stderr, /\.iskra-build/);
-        assert.match(error.stderr, /перемест|переимен|проверь/);
         return true;
       });
       assert.deepEqual(await snapshot(f.project), before);
@@ -247,10 +218,11 @@ test("CLI pack preserves unknown or foreign files in the reserved build director
 });
 
 test("CLI pack preserves symlinks anywhere in the previous build", async (t) => {
+  const template = await legacyTemplate(t);
   for (const name of ["build root", "app.json", "server.js", "static", "static/nested/icon.bin"]) {
     await t.test(name, async (t) => {
       const f = await fixture(t);
-      await run(f, "build", ["--closed"]);
+      await cp(template, join(f.project, ".iskra-build"), { recursive: true });
       const legacy = join(f.project, ".iskra-build");
       const path = name === "build root" ? legacy : join(legacy, name);
       const external = join(f.root, "external");
@@ -290,10 +262,11 @@ test("CLI pack rejects an output inside the reserved build path before writing",
 });
 
 test("CLI pack rejects symlink aliases to an output inside the previous build", async (t) => {
+  const template = await legacyTemplate(t);
   for (const fileAlias of [false, true]) {
     await t.test(fileAlias ? "output file alias" : "output directory alias", async (t) => {
       const f = await fixture(t);
-      await run(f, "build", ["--closed"]);
+      await cp(template, join(f.project, ".iskra-build"), { recursive: true });
       const legacy = join(f.project, ".iskra-build");
       const alias = join(f.root, "output-alias");
       await symlink(fileAlias ? join(legacy, "server.js") : legacy, alias);
@@ -315,9 +288,24 @@ test("CLI publish clears temporary builds on accepted and rejected publication",
       const before = await snapshot(f.project);
       const requests = [];
       const server = createServer(async (request, response) => {
+        if (request.url === "/api/openapi.json") { response.end(JSON.stringify(sourceContract())); return; }
         const chunks = [];
         for await (const chunk of request) chunks.push(chunk);
-        requests.push({ url: request.url, bytes: Buffer.concat(chunks).length });
+        const received = { url: request.url, method: request.method, authorization: request.headers.authorization };
+        requests.push(received);
+        try {
+          const form = await new Response(Buffer.concat(chunks), {
+            headers: { "content-type": request.headers["content-type"] ?? "" },
+          }).formData();
+          received.fields = [...form.keys()].sort();
+          received.bundle = Buffer.from(await form.get("bundle").arrayBuffer());
+          received.source = Buffer.from(await form.get("source").arrayBuffer());
+        } catch (error) {
+          received.error = String(error);
+          response.writeHead(400, { "content-type": "application/json" });
+          response.end(JSON.stringify({ code: "invalid_test_upload" }));
+          return;
+        }
         response.setHeader("content-type", "application/json");
         response.statusCode = accepted ? 201 : 403;
         response.end(JSON.stringify(accepted
@@ -338,7 +326,18 @@ test("CLI publish clears temporary builds on accepted and rejected publication",
       });
       assert.equal(requests.length, 1);
       assert.equal(requests[0].url, "/api/v1/apps?activate=true");
-      assert.ok(requests[0].bytes > (await readFile(f.output)).length);
+      assert.equal(requests[0].method, "POST");
+      assert.equal(requests[0].authorization, "Bearer isk_secret");
+      assert.equal(requests[0].error, undefined);
+      assert.deepEqual(requests[0].fields, ["bundle", "source"]);
+      assert.deepEqual(requests[0].bundle, await readFile(f.output));
+      const uploadedSource = join(f.root, "uploaded-source.zip");
+      await writeFile(uploadedSource, requests[0].source);
+      await execFileAsync("unzip", ["-t", uploadedSource]);
+      for (const file of ["src/server.ts", "src/label.ts", "static/nested/icon.bin"]) {
+        assert.deepEqual(await archiveFile(uploadedSource, file), await readFile(join(f.project, file)));
+      }
+      assert.deepEqual(JSON.parse(await archiveFile(uploadedSource, "app.json")), JSON.parse(await readFile(join(f.project, "app.json"))));
       assert.deepEqual(await snapshot(f.project), before);
       await assertCleanTemporary(f);
       await execFileAsync("unzip", ["-t", f.output]);

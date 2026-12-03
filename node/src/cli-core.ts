@@ -21,6 +21,7 @@ import { build, type Plugin } from "esbuild";
 import { ZipFile } from "yazl";
 import { z, type ZodType } from "zod";
 
+import { assertSourceReferencePath, packSourceArchive } from "./source-archive.js";
 import { parseManifest } from "./manifest.js";
 import {
   APP_LAYOUTS,
@@ -163,23 +164,78 @@ export async function buildApp(projectDir: string, options: BuildOptions = {}): 
   return outDir;
 }
 
-async function bundleApp(root: string, outDir: string, options: PackOptions): Promise<void> {
+async function buildRuntime(
+  root: string,
+  outfile: string,
+  options: PackOptions,
+  sourceClosure = false,
+) {
+  const canonicalRoot = await realpath(root);
+  const trustedPackageRoots = new Set<string>();
   const plugins = [rejectNativeModules()];
-  if (options.closedDependencies) plugins.unshift(closedDependencyPlugin(await realpath(root)));
-  await build({
-    entryPoints: [join(root, "src/server.ts")],
-    outfile: join(outDir, "server.js"),
+  if (options.closedDependencies || sourceClosure)
+    plugins.unshift(closedDependencyPlugin(canonicalRoot, trustedPackageRoots, sourceClosure));
+  const result = await build({
+    absWorkingDir: canonicalRoot,
+    entryPoints: [join(canonicalRoot, "src/server.ts")],
+    outfile,
     bundle: true,
     format: "esm",
     platform: "node",
     target: "node24",
+    // Closed and source-closure builds own author transforms; ambient root/parent
+    // tsconfig files are outside the archive and must not alter a restored build.
+    ...(options.closedDependencies || sourceClosure ? { tsconfigRaw: {} } : {}),
     sourcemap: false,
     logLevel: "silent",
+    metafile: sourceClosure,
+    write: sourceClosure ? false : true,
     plugins,
   });
+  const inputs = Object.keys(result.metafile?.inputs ?? {})
+    .map((path) => resolve(canonicalRoot, path))
+    .filter((path) => !trustedPackageRoot(path, canonicalRoot, trustedPackageRoots));
+  return { result, inputs };
+}
+
+async function bundleApp(root: string, outDir: string, options: PackOptions): Promise<void> {
+  await buildRuntime(root, join(outDir, "server.js"), options);
+  await copyRuntimeFiles(root, outDir);
+}
+
+async function copyRuntimeFiles(root: string, outDir: string): Promise<void> {
   await cp(join(root, "app.json"), join(outDir, "app.json"));
   const staticDir = join(root, "static");
   if (await exists(staticDir)) await cp(staticDir, join(outDir, "static"), { recursive: true });
+}
+
+/** Analyzes the supported SDK project with the runtime resolver before packing sources. */
+export async function packProjectSource(projectDir: string, output: string): Promise<string> {
+  const root = await realpath(resolve(projectDir));
+  await checkApp(root);
+  const { inputs } = await buildRuntime(root, join(root, ".iskra-build/server.js"), {}, true);
+  return packSourceArchive(root, output, { buildInputs: inputs });
+}
+
+/** Uses a single build graph for the runtime and its complete author archive. */
+export async function packProjectPair(
+  projectDir: string,
+  bundleOutput: string,
+  sourceOutput: string,
+  options: PackOptions = {},
+): Promise<void> {
+  const root = await realpath(resolve(projectDir));
+  await checkApp(root);
+  const staging = await mkdtemp(join(tmpdir(), "iskra-app-pair-"));
+  try {
+    const { result, inputs } = await buildRuntime(root, join(staging, "server.js"), options, true);
+    await packSourceArchive(root, sourceOutput, { buildInputs: inputs });
+    for (const file of result.outputFiles ?? []) await writeFile(file.path, file.contents);
+    await copyRuntimeFiles(root, staging);
+    await packApp(staging, bundleOutput);
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
 }
 
 // Автоматическая упаковка владеет временным staging: авторский каталог остаётся
@@ -321,11 +377,19 @@ export async function packApp(buildDir: string, outputPath: string): Promise<voi
 
 export async function publishApp(
   bundle: Blob | Uint8Array | string,
+  source: Blob | Uint8Array | string,
   options: PublishOptions,
 ): Promise<PublishResult> {
+  if (!(source instanceof Blob || source instanceof Uint8Array || (typeof source === "string" && source)))
+    throw new AppAPIError("source_required: передайте авторский ZIP", { code: "source_required" });
   const { fetcher, apiURL, deadline } = appAPIContext(options);
   const body = new FormData();
   body.set("bundle", await bundleBlob(bundle), "app.zip");
+  const sourceBlob = await bundleBlob(source);
+  if (!sourceBlob.size)
+    throw new AppAPIError("source_required: передайте непустой авторский ZIP", { code: "source_required" });
+  body.set("source", sourceBlob, "source.zip");
+  await requireSourceContract(fetcher, apiURL, Boolean(options.appId), deadline);
   const path = options.appId
     ? `/api/v1/apps/${encodeURIComponent(options.appId)}/versions`
     : "/api/v1/apps";
@@ -338,6 +402,7 @@ export async function publishApp(
       `${apiURL}${path}${query}`,
       {
         method: "POST",
+        redirect: "error",
         headers: { authorization: `Bearer ${options.apiKey}` },
         body,
       },
@@ -352,9 +417,19 @@ export async function publishApp(
         : "ответ публикации не получен; проверь состояние перед повторной отправкой";
     throw new PublicationUnknownError(detail, knownIdentity);
   }
-  const published = await jsonResponse(response, deadline);
+  const { payload: published, bodyState: publicationBodyState } = await jsonResponse(
+    response,
+    deadline,
+  );
   const metadata = responseMetadata(response, published, knownIdentity);
   if (!response.ok) throw new AppAPIError(publicationDetail(response.status, published), metadata);
+  if (publicationBodyState !== "received")
+    throw new PublicationUnknownError(
+      publicationBodyState === "deadline"
+        ? publicationTimeoutError().message
+        : "ответ публикации не получен; проверь состояние перед повторной отправкой",
+      metadata,
+    );
   const appId = nonemptyWireString(published?.id);
   const version = nonemptyWireString(published?.version);
   if (
@@ -406,7 +481,7 @@ export async function publishApp(
       transientPollFailures += 1;
       continue;
     }
-    const detail = await jsonResponse(statusResponse, deadline);
+    const { payload: detail, bodyState } = await jsonResponse(statusResponse, deadline);
     if (statusResponse.status >= 500) {
       transientPollFailures += 1;
       continue;
@@ -422,8 +497,12 @@ export async function publishApp(
         statusMetadata,
       );
     }
+    if (bodyState === "deadline") return probingResult();
+    if (bodyState === "interrupted") {
+      transientPollFailures += 1;
+      continue;
+    }
     if (!detail) {
-      if (Date.now() >= deadline) return probingResult();
       throw new PublicationFailedError(
         appId,
         version,
@@ -457,6 +536,61 @@ export async function publishApp(
     }
   }
   return probingResult();
+}
+
+async function requireSourceContract(
+  fetcher: typeof globalThis.fetch,
+  apiURL: string,
+  version: boolean,
+  deadline: number,
+): Promise<void> {
+  try {
+    const response = await fetchBeforePublicationDeadline(fetcher, `${apiURL}/api/openapi.json`, {
+      method: "GET",
+      redirect: "error",
+    }, deadline);
+    if (!response.ok) throw new Error("discovery HTTP refusal");
+    const { payload: document, bodyState } = await jsonResponse(response, deadline);
+    if (!document || bodyState !== "received") throw new Error("invalid discovery");
+    const dereference = (value: unknown): Record<string, unknown> => {
+      const seen = new Set<string>();
+      let node = objectRecord(value);
+      while (node && "$ref" in node) {
+        const ref = node.$ref;
+        if (typeof ref !== "string" || !ref.startsWith("#/") || seen.has(ref))
+          throw new Error("unresolvable reference");
+        seen.add(ref);
+        let target: unknown = document;
+        for (const segment of ref.slice(2).split("/")) {
+          const key = decodeURIComponent(segment).replaceAll("~1", "/").replaceAll("~0", "~");
+          const record = objectRecord(target);
+          target = record && Object.hasOwn(record, key) ? record[key] : undefined;
+        }
+        node = objectRecord(target);
+      }
+      if (!node) throw new Error("missing schema object");
+      return node;
+    };
+    const paths = dereference(document.paths);
+    const path = version ? "/api/v1/apps/{id}/versions" : "/api/v1/apps";
+    const operation = dereference(dereference(paths[path]).post);
+    const request = dereference(operation.requestBody);
+    const content = dereference(request.content);
+    const schema = dereference(dereference(content["multipart/form-data"]).schema);
+    if (schema.type !== "object" || !Array.isArray(schema.required))
+      throw new Error("unknown multipart schema");
+    const properties = dereference(schema.properties);
+    for (const field of ["bundle", "source"]) {
+      const property = dereference(properties[field]);
+      if (!schema.required.includes(field) || property.type !== "string" || property.format !== "binary")
+        throw new Error("missing required binary source contract");
+    }
+  } catch {
+    throw new AppAPIError(
+      "source_contract_unavailable: обновите установку Искры или проверьте адрес API; публикация требует обязательные bundle и source",
+      { code: "source_contract_unavailable" },
+    );
+  }
 }
 
 const accessResponseSchema = z.object({
@@ -540,9 +674,16 @@ async function appJSONRequest(
         : "ответ API не получен";
     throw new AppAPIError(detail, identity);
   }
-  const payload = await jsonResponse(response, deadline);
+  const { payload, bodyState } = await jsonResponse(response, deadline);
   const metadata = responseMetadata(response, payload, identity);
   if (!response.ok) throw new AppAPIError(publicationDetail(response.status, payload), metadata);
+  if (bodyState !== "received")
+    throw new AppAPIError(
+      bodyState === "deadline"
+        ? "ответ API не получен за отведённое время"
+        : "ответ API не получен",
+      metadata,
+    );
   if (!payload || !responseSchema.safeParse(payload).success)
     throw new AppAPIError("ответ API имеет неверный формат", {
       ...metadata,
@@ -677,8 +818,11 @@ function terminalPublicationResult(
   };
 }
 
-function closedDependencyPlugin(projectRoot: string): Plugin {
-  const trustedPackageRoots = new Set<string>();
+function closedDependencyPlugin(
+  projectRoot: string,
+  trustedPackageRoots = new Set<string>(),
+  archiveReferences = false,
+): Plugin {
   return {
     name: "iskra-closed-dependencies",
     setup(pluginBuild) {
@@ -692,7 +836,9 @@ function closedDependencyPlugin(projectRoot: string): Plugin {
               isWithinOrEqual(projectRoot, realEntry) &&
               !entersNodeModules(projectRoot, realEntry)
             ) {
-              return;
+              // Explicit resolution also gives the entry point the same
+              // package-type-independent parse contract as author imports.
+              return { path: realEntry, sideEffects: true };
             }
             return {
               errors: [
@@ -721,6 +867,8 @@ function closedDependencyPlugin(projectRoot: string): Plugin {
               errors: [{ text: `импорт ${args.path} напрямую входит в node_modules` }],
             };
           }
+          if (archiveReferences && !importerPackageRoot)
+            assertSourceReferencePath(projectRoot, lexicalPath);
           const resolved = await pluginBuild.resolve(args.path, {
             importer: args.importer,
             namespace: args.namespace,
@@ -738,7 +886,13 @@ function closedDependencyPlugin(projectRoot: string): Plugin {
               errors: [{ text: `импорт ${args.path} входит в node_modules через ссылку` }],
             };
           }
-          return { ...resolved, path: realPath };
+          // Only package-owned dependencies inherit their package sideEffects
+          // metadata. Author files are archived without ambient package.json.
+          return {
+            ...resolved,
+            path: realPath,
+            sideEffects: importerPackageRoot ? resolved.sideEffects : true,
+          };
         }
         if (builtins.has(args.path)) return { path: args.path, external: true };
         const packageName = packageOf(args.path);
@@ -867,22 +1021,36 @@ async function bundleBlob(bundle: Blob | Uint8Array | string): Promise<Blob> {
   return new Blob([bundle as Uint8Array<ArrayBuffer>], { type: "application/zip" });
 }
 
-async function jsonResponse(
-  response: Response,
-  deadline: number,
-): Promise<Record<string, unknown> | undefined> {
+interface JSONResponseResult {
+  readonly payload: Record<string, unknown> | undefined;
+  readonly bodyState: "received" | "interrupted" | "deadline";
+}
+
+async function jsonResponse(response: Response, deadline: number): Promise<JSONResponseResult> {
   // Deadline охватывает тело ответа; медленный/оборванный JSON не превращает
   // принятый POST в бессрочное ожидание и не выводится как сырой HTML/текст.
+  // Результат таймера сохраняется явно: он может прийти до границы системных часов.
   const remaining = Math.max(0, deadline - Date.now());
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      response
-        .json()
-        .then(objectRecord)
-        .catch(() => undefined),
-      new Promise<undefined>((resolveTimeout) => {
-        timer = setTimeout(() => resolveTimeout(undefined), remaining);
+      response.text().then(
+        (text): JSONResponseResult => {
+          let payload: Record<string, unknown> | undefined;
+          try {
+            payload = objectRecord(JSON.parse(text));
+          } catch {
+            // Полностью прочитанный невалидный JSON — ошибка формата ответа.
+          }
+          return { payload, bodyState: "received" };
+        },
+        (): JSONResponseResult => ({ payload: undefined, bodyState: "interrupted" }),
+      ),
+      new Promise<JSONResponseResult>((resolveTimeout) => {
+        timer = setTimeout(
+          () => resolveTimeout({ payload: undefined, bodyState: "deadline" }),
+          remaining,
+        );
       }),
     ]);
   } finally {

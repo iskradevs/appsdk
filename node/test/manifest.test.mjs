@@ -10,9 +10,10 @@ test("SDK хранит точную schema платформы", async () => {
   assert.deepEqual(generated, platform);
 });
 
-test("SDK и Go одинаково классифицируют manifest golden", async () => {
+test("SDK классифицирует общий manifest golden", async () => {
   const { validateManifest } = await sdk;
   const cases = JSON.parse(await readFile(new URL("../../manifest/testdata/parity.json", import.meta.url), "utf8"));
+  assert.ok(Array.isArray(cases) && cases.length > 0, "shared manifest golden must not be empty");
   for (const fixture of cases) {
     assert.equal(validateManifest(fixture.manifest).ok, fixture.valid, fixture.name);
   }

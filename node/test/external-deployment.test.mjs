@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 import * as core from "../dist/cli-core.js";
+
+import { publicationFixture, sourceContract } from "./fixtures/publication-contract.mjs";
+const publishApp = publicationFixture(core.publishApp);
 
 const execFileAsync = promisify(execFile);
 const sdkRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -17,7 +21,13 @@ const apiKey = "isk_external_agent_secret";
 
 async function fixture(t, handler) {
   const requests = [];
+  const discoveryRequests = [];
   const server = createServer(async (request, response) => {
+    if (request.url === "/api/openapi.json") {
+      discoveryRequests.push({ method: request.method, url: request.url });
+      response.end(JSON.stringify(sourceContract()));
+      return;
+    }
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const captured = {
@@ -34,16 +44,19 @@ async function fixture(t, handler) {
     server.closeAllConnections();
     server.close();
   });
-  return { requests, apiUrl: `http://127.0.0.1:${server.address().port}` };
+  return { requests, discoveryRequests, apiUrl: `http://127.0.0.1:${server.address().port}` };
 }
 
+// Opaque byte fixtures: no ZIP validation, app packaging or runtime build here.
 async function bundle(t) {
   const root = await mkdtemp(join(tmpdir(), "iskra-cli-external-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x42, 0x0a]);
   const path = join(root, "provided.zip");
   await writeFile(path, bytes);
-  return { path, bytes };
+  const source = join(root, "source.zip");
+  await writeFile(source, Buffer.from("exact author source bytes"));
+  return { path, bytes, source };
 }
 
 function run(args, apiUrl) {
@@ -81,10 +94,11 @@ test("publish --bundle uploads exact archive and preserves no-activate and viewe
     }),
   );
   const result = await run(
-    ["publish", "--bundle", archive.path, "--app-id", appId, "--no-activate"],
+    ["publish", "--bundle", archive.path, "--source", archive.source, "--app-id", appId, "--no-activate"],
     http.apiUrl,
   );
   assert.equal(result.stderr, "");
+  assert.deepEqual(http.discoveryRequests, [{ method: "GET", url: "/api/openapi.json" }]);
   assert.deepEqual(JSON.parse(result.stdout), {
     appId,
     version: "1.2.3",
@@ -103,7 +117,8 @@ test("publish --bundle uploads exact archive and preserves no-activate and viewe
     headers: request.headers,
     body: request.body,
   }).formData();
-  assert.deepEqual([...form.keys()], ["bundle"]);
+  assert.deepEqual([...form.keys()], ["bundle", "source"]);
+  assert.deepEqual(Buffer.from(await form.get("source").arrayBuffer()), await readFile(archive.source));
   assert.deepEqual(Buffer.from(await form.get("bundle").arrayBuffer()), archive.bytes);
 });
 
@@ -118,6 +133,7 @@ for (const conflict of [["--path", "."], ["--output", "unused.zip"], ["--closed"
     assert.match(result.stderr, /--bundle.*(несовместим|сочетать)/);
     assert.ok(result.stderr.includes(conflict[0]));
     assert.equal(http.requests.length, 0);
+    assert.equal(http.discoveryRequests.length, 0);
   });
 }
 
@@ -148,10 +164,13 @@ test("status emits exact wire DTO after one authenticated version GET", async (t
 test("access sends only access in one authenticated PATCH", async (t) => {
   const dto = { id: appId, access: "org", viewer_base_url: "https://apps.example.test/notes/" };
   const http = await fixture(t, (_request, response) => json(response, 200, dto));
+  const wrongDefault = await fixture(t, (_request, response) => json(response, 200, dto));
   const result = await run(
     ["access", "--app-id", appId, "--access", "org", "--api-url", http.apiUrl],
-    "http://unused.invalid",
+    wrongDefault.apiUrl,
   );
+  assert.equal(wrongDefault.requests.length, 0);
+  assert.equal(wrongDefault.discoveryRequests.length, 0);
   assert.deepEqual(JSON.parse(result.stdout), dto);
   assert.equal(http.requests.length, 1);
   assert.equal(http.requests[0].method, "PATCH");
@@ -173,6 +192,7 @@ for (const args of [
     assert.equal(result.code, 1);
     assert.match(result.stderr, /UUID|--version|--access/);
     assert.equal(http.requests.length, 0);
+    assert.equal(http.discoveryRequests.length, 0);
   });
 }
 
@@ -194,7 +214,7 @@ test("initial publish HTTP error preserves problem metadata and known identity",
     });
   });
   const result = await failure(
-    ["publish", "--bundle", archive.path, "--app-id", appId],
+    ["publish", "--bundle", archive.path, "--source", archive.source, "--app-id", appId],
     http.apiUrl,
   );
   assert.deepEqual(result.output, {
@@ -247,20 +267,20 @@ test("access error omits credentials and request details from all output", async
     }),
   );
   const result = await failure(["access", "--app-id", appId, "--access", "public"], http.apiUrl);
-  assert.equal(result.output.error, "app_api_error");
-  assert.equal(result.output.status, 403);
-  assert.equal(result.output.code, "access_denied");
-  assert.equal(result.output.params.reason, "scope");
-  assert.ok(result.output.params.message.includes("[redacted]"));
+  assert.deepEqual(result.output, {
+    error: "app_api_error", status: 403, code: "access_denied",
+    params: { reason: "scope", message: "rejected [redacted]" },
+    request_id: "req-denied", app_id: appId, detail: "cannot use [redacted]",
+  });
 });
 
-for (const [status, body, expected] of [
+for (const [status, body, expected, label] of [
   [502, "<html>upstream failed</html>", "app_api_error"],
-  [201, "null", "app_publication_unknown"],
+  [201, "null", "app_publication_unknown", "null"],
   [202, "[]", "app_publication_unknown"],
-  [201, "{not json", "app_publication_unknown"],
+  [201, "{not json", "app_publication_unknown", "malformed JSON"],
 ]) {
-  test(`publish preserves HTTP metadata for ${status} malformed/non-object response`, async (t) => {
+  test(`publish preserves HTTP metadata for ${status} malformed/non-object response${status === 201 ? ` (${label})` : ""}`, async (t) => {
     const archive = await bundle(t);
     const http = await fixture(t, (_request, response) => {
       response.writeHead(status, {
@@ -269,8 +289,9 @@ for (const [status, body, expected] of [
       });
       response.end(body);
     });
-    const result = await failure(["publish", "--bundle", archive.path], http.apiUrl);
+    const result = await failure(["publish", "--bundle", archive.path, "--source", archive.source], http.apiUrl);
     assert.equal(result.output.error, expected);
+    assert.equal(result.output.code, status >= 400 ? undefined : "invalid_api_response");
     assert.equal(result.output.status, status);
     assert.equal(result.output.request_id, "req-malformed");
     assert.equal(result.output.app_id, undefined);
@@ -282,7 +303,7 @@ for (const [status, body, expected] of [
 test("preacceptance connection failure is unknown without POST retry or invented identity", async (t) => {
   const archive = await bundle(t);
   const http = await fixture(t, (_request, response) => response.destroy());
-  const result = await failure(["publish", "--bundle", archive.path], http.apiUrl);
+  const result = await failure(["publish", "--bundle", archive.path, "--source", archive.source], http.apiUrl);
   assert.equal(result.output.error, "app_publication_unknown");
   assert.equal(result.output.app_id, undefined);
   assert.equal(result.output.version, undefined);
@@ -292,7 +313,7 @@ test("preacceptance connection failure is unknown without POST retry or invented
 test("initial timeout is typed unknown and retains a known update app ID", async () => {
   let calls = 0;
   await assert.rejects(
-    core.publishApp(new Blob(["bundle"]), {
+    publishApp(new Blob(["bundle"]), {
       apiUrl: "http://iskra.invalid",
       apiKey,
       appId,
@@ -305,6 +326,7 @@ test("initial timeout is typed unknown and retains a known update app ID", async
       },
     }),
     (error) => {
+      assert.ok(error instanceof core.PublicationUnknownError);
       assert.equal(error.name, "PublicationUnknownError");
       assert.equal(error.appId, appId);
       assert.equal(error.version, undefined);
@@ -318,7 +340,7 @@ test("initial timeout is typed unknown and retains a known update app ID", async
 test("accepted publication 4xx retains durable IDs and structured HTTP metadata", async () => {
   let calls = 0;
   await assert.rejects(
-    core.publishApp(new Blob(["bundle"]), {
+    publishApp(new Blob(["bundle"]), {
       apiUrl: "http://iskra.invalid",
       apiKey,
       pollIntervalMs: 1,
@@ -360,7 +382,7 @@ test("accepted probe failure CLI output retains durable IDs and diagnostic", asy
       publication: { version: "1.2.3", state: "pending", probe_error: "healthz вернул 503" },
     });
   });
-  const result = await failure(["publish", "--bundle", archive.path], http.apiUrl);
+  const result = await failure(["publish", "--bundle", archive.path, "--source", archive.source], http.apiUrl);
   assert.equal(result.output.error, "app_publication_failed");
   assert.equal(result.output.app_id, appId);
   assert.equal(result.output.version, "1.2.3");
@@ -371,7 +393,7 @@ test("accepted probe failure CLI output retains durable IDs and diagnostic", asy
 
 test("non-JSON transient poll retries and preserves viewer URL from acceptance", async () => {
   let calls = 0;
-  const result = await core.publishApp(new Blob(["bundle"]), {
+  const result = await publishApp(new Blob(["bundle"]), {
     apiUrl: "http://iskra.invalid",
     apiKey,
     pollIntervalMs: 1,
@@ -396,8 +418,10 @@ test("non-JSON transient poll retries and preserves viewer URL from acceptance",
     },
   });
   assert.equal(calls, 3);
-  assert.equal(result.viewerBaseUrl, "https://apps.example.test/notes/");
-  assert.equal(result.activated, true);
+  assert.deepEqual(result, {
+    appId, version: "1.2.3", state: "ready", currentVersion: "1.2.3", activated: true,
+    viewerBaseUrl: "https://apps.example.test/notes/",
+  });
 });
 
 test("API diagnostics redact credential header text and request options", async (t) => {
@@ -409,8 +433,10 @@ test("API diagnostics redact credential header text and request options", async 
     }),
   );
   const result = await failure(["access", "--app-id", appId, "--access", "org"], http.apiUrl);
-  assert.equal(result.output.params.reason, "scope");
-  assert.equal(result.output.params.requestInit, undefined);
+  assert.deepEqual(result.output, {
+    error: "app_api_error", status: 403, code: "denied", app_id: appId,
+    detail: "received [redacted]", params: { reason: "scope" },
+  });
 });
 
 test("stderr stays concise while structured diagnostics retain full safe detail", async (t) => {
@@ -434,7 +460,7 @@ test("publish HTTP error recovers server-known IDs without discarding diagnostic
       request_id: "req-arm",
     }),
   );
-  const result = await failure(["publish", "--bundle", archive.path], http.apiUrl);
+  const result = await failure(["publish", "--bundle", archive.path, "--source", archive.source], http.apiUrl);
   assert.equal(result.output.error, "app_api_error");
   assert.equal(result.output.app_id, appId);
   assert.equal(result.output.version, "2.0.0");
@@ -450,7 +476,7 @@ test("accepted poll HTTP error prints durable IDs and complete problem metadata"
     response.setHeader("x-request-id", "req-poll-cli");
     json(response, 403, { code: "insufficient_scope", params: { reason: "apps:read" } });
   });
-  const result = await failure(["publish", "--bundle", archive.path], http.apiUrl);
+  const result = await failure(["publish", "--bundle", archive.path, "--source", archive.source], http.apiUrl);
   assert.deepEqual(result.output, {
     error: "app_publication_failed",
     app_id: appId,
@@ -481,7 +507,7 @@ test("malformed status success retains HTTP metadata and requested identity", as
 
 test("postacceptance body timeout stays probing with viewer URL and no activation claim", async () => {
   let calls = 0;
-  const result = await core.publishApp(new Blob(["bundle"]), {
+  const result = await publishApp(new Blob(["bundle"]), {
     apiUrl: "http://iskra.invalid",
     apiKey,
     pollIntervalMs: 1,
@@ -511,6 +537,211 @@ test("postacceptance body timeout stays probing with viewer URL and no activatio
   });
 });
 
+test("postacceptance body deadline keeps probing even before wall clock deadline", { timeout: 5000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  let pollStarted;
+  const polling = new Promise((resolve) => {
+    pollStarted = resolve;
+  });
+  const completion = publishApp(new Blob(["bundle"]), {
+      apiUrl: "http://iskra.invalid",
+      apiKey,
+      pollIntervalMs: 1,
+      timeoutMs: 60_000,
+      fetch: async () => {
+        calls += 1;
+        if (calls === 1)
+          return Response.json(
+            {
+              id: appId,
+              version: "1.2.3",
+              state: "probing",
+              viewer_base_url: "https://apps.example.test/notes/",
+            },
+            { status: 202 },
+          );
+        pollStarted();
+        return new Response(new ReadableStream({ start() {} }));
+      },
+    })
+    .then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+  await nextTurn();
+  t.mock.timers.tick(1);
+  await polling;
+  await nextTurn();
+  t.mock.timers.tick(60_000);
+  const outcome = await completion;
+  assert.ifError(outcome.error);
+  assert.equal(calls, 2);
+  assert.deepEqual(outcome.value, {
+    appId,
+    version: "1.2.3",
+    state: "probing",
+    activated: false,
+    viewerBaseUrl: "https://apps.example.test/notes/",
+  });
+});
+
+for (const [reason, bodyError] of [
+  ["AbortError", new DOMException("body deadline", "AbortError")],
+  ["TimeoutError", new DOMException("body deadline", "TimeoutError")],
+  ["undici body timeout", new TypeError("terminated", { cause: { code: "UND_ERR_BODY_TIMEOUT" } })],
+  ["truncated body", new TypeError("terminated")],
+]) {
+  test(`postacceptance ${reason} while reading status retries the accepted publication`, async () => {
+    let calls = 0;
+    const result = await publishApp(new Blob(["bundle"]), {
+      apiUrl: "http://iskra.invalid",
+      apiKey,
+      pollIntervalMs: 1,
+      timeoutMs: 1000,
+      fetch: async () => {
+        calls += 1;
+        if (calls === 1)
+          return Response.json(
+            {
+              id: appId,
+              version: "1.2.3",
+              state: "probing",
+              viewer_base_url: "https://apps.example.test/notes/",
+            },
+            { status: 202 },
+          );
+        if (calls === 3)
+          return Response.json({
+            id: appId,
+            current_version: "1.2.3",
+            publication: { version: "1.2.3", state: "ready" },
+          });
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(bodyError);
+            },
+          }),
+        );
+      },
+    });
+    assert.equal(calls, 3);
+    assert.deepEqual(result, {
+      appId,
+      version: "1.2.3",
+      state: "ready",
+      currentVersion: "1.2.3",
+      activated: true,
+      viewerBaseUrl: "https://apps.example.test/notes/",
+    });
+  });
+}
+
+test("postacceptance fully received malformed status stays a protocol failure", async () => {
+  let calls = 0;
+  await assert.rejects(
+    publishApp(new Blob(["bundle"]), {
+      apiUrl: "http://iskra.invalid",
+      apiKey,
+      pollIntervalMs: 1,
+      timeoutMs: 1000,
+      fetch: async () => {
+        calls += 1;
+        return calls === 1
+          ? Response.json({ id: appId, version: "1.2.3", state: "probing" }, { status: 202 })
+          : new Response("<html>not JSON</html>");
+      },
+    }),
+    (error) => {
+      assert.ok(error instanceof core.PublicationFailedError);
+      assert.equal(error.name, "PublicationFailedError");
+      assert.equal(error.code, "invalid_api_response");
+      assert.equal(error.appId, appId);
+      assert.equal(error.version, "1.2.3");
+      assert.equal(error.status, 200);
+      return true;
+    },
+  );
+  assert.equal(calls, 2);
+});
+
+for (const command of ["publish", "status"]) {
+  test(`${command} interrupted body retains HTTP metadata without claiming malformed JSON`, async () => {
+    const options = {
+      apiUrl: "http://iskra.invalid",
+      apiKey,
+      appId,
+      timeoutMs: 1000,
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new DOMException("body deadline", "TimeoutError"));
+            },
+          }),
+          { status: 200, headers: { "x-request-id": "req-body-timeout" } },
+        ),
+    };
+    await assert.rejects(
+      command === "publish"
+        ? publishApp(new Blob(["bundle"]), options)
+        : core.getAppStatus(appId, "1.2.3", options),
+      (error) => {
+        assert.ok(error instanceof (command === "publish" ? core.PublicationUnknownError : core.AppAPIError));
+        assert.equal(error.name, command === "publish" ? "PublicationUnknownError" : "AppAPIError");
+        assert.equal(error.appId, appId);
+        assert.equal(error.version, command === "publish" ? undefined : "1.2.3");
+        assert.equal(error.status, 200);
+        assert.equal(error.requestId, "req-body-timeout");
+        assert.equal(error.code, undefined);
+        return true;
+      },
+    );
+  });
+}
+
+for (const phase of ["initial", "poll"]) {
+  test(`${phase} HTTP refusal remains terminal when its response body times out`, async () => {
+    let calls = 0;
+    await assert.rejects(
+      publishApp(new Blob(["bundle"]), {
+        apiUrl: "http://iskra.invalid",
+        apiKey,
+        appId,
+        pollIntervalMs: 1,
+        timeoutMs: 1000,
+        fetch: async () => {
+          calls += 1;
+          if (phase === "poll" && calls === 1)
+            return Response.json(
+              { id: appId, version: "1.2.3", state: "probing" },
+              { status: 202 },
+            );
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new DOMException("body deadline", "TimeoutError"));
+              },
+            }),
+            { status: 403, headers: { "x-request-id": "req-refused-body" } },
+          );
+        },
+      }),
+      (error) => {
+        assert.ok(error instanceof (phase === "initial" ? core.AppAPIError : core.PublicationFailedError));
+        assert.equal(error.name, phase === "initial" ? "AppAPIError" : "PublicationFailedError");
+        assert.equal(error.status, 403);
+        assert.equal(error.appId, appId);
+        assert.equal(error.requestId, "req-refused-body");
+        assert.match(error.message, /403/);
+        return true;
+      },
+    );
+    assert.equal(calls, phase === "initial" ? 1 : 2);
+  });
+}
+
 
 const validStatusDTO = {
   id: appId, slug: "notes", title: "Notes", access: "private", status: "active",
@@ -529,27 +760,37 @@ for (const command of ["status", "access"]) {
     ["invalid optional current version", { ...valid, current_version: 5 }],
     ...(command === "status" ? [
       ["incomplete publication", { ...valid, publication: {} }],
+      ["missing publication state", { ...valid, publication: { version: "1.2.3", activate_on_ready: true, outcome: "activated" } }],
       ["invalid activation flag", { ...valid, publication: { ...valid.publication, activate_on_ready: "true" } }],
       ["invalid publication outcome", { ...valid, publication: { ...valid.publication, outcome: "unknown" } }],
     ] : []),
   ];
   for (const [label, dto] of malformed) {
-    test(`${command} rejects contract-invalid successful response: ${label}`, async (t) => {
-      const http = await fixture(t, (_request, response) => {
-        response.setHeader("x-request-id", "req-invalid-success");
-        json(response, 200, dto);
-      });
-      const args = command === "status"
-        ? ["status", "--app-id", appId, "--version", "1.2.3"]
-        : ["access", "--app-id", appId, "--access", "org"];
-      const result = await failure(args, http.apiUrl);
-      assert.equal(result.output.error, "app_api_error");
-      assert.equal(result.output.status, 200);
-      assert.equal(result.output.code, "invalid_api_response");
-      assert.equal(result.output.request_id, "req-invalid-success");
-      assert.equal(result.output.app_id, appId);
-      if (command === "status") assert.equal(result.output.version, "1.2.3");
-      assert.equal(http.requests.length, 1);
+    // These rows own SDK DTO validation, not CLI formatting or socket behavior.
+    test(`${command} rejects contract-invalid successful response: ${label}`, async () => {
+      let calls = 0;
+      const options = {
+        apiUrl: "http://iskra.invalid", apiKey,
+        fetch: async () => {
+          calls += 1;
+          return Response.json(dto, { status: 200, headers: { "x-request-id": "req-invalid-success" } });
+        },
+      };
+      await assert.rejects(
+        command === "status"
+          ? core.getAppStatus(appId, "1.2.3", options)
+          : core.updateAppAccess(appId, "org", options),
+        (error) => {
+          assert.ok(error instanceof core.AppAPIError);
+          assert.equal(error.code, "invalid_api_response");
+          assert.equal(error.status, 200);
+          assert.equal(error.requestId, "req-invalid-success");
+          assert.equal(error.appId, appId);
+          assert.equal(error.version, command === "status" ? "1.2.3" : undefined);
+          return true;
+        },
+      );
+      assert.equal(calls, 1);
     });
   }
 }

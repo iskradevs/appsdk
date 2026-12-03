@@ -1,8 +1,13 @@
+import { IskraAPIError } from "./errors.js";
+import { createAppsClient, type AppsClient, type AppsTargetOptions } from "./apps-client.js";
+export { IskraAPIError, type IskraAPIErrorMetadata } from "./errors.js";
 import type { HeadlessResponse } from "./interactive.js";
 
 export interface IskraClientOptions {
   readonly apiUrl: string;
-  readonly token: string;
+  readonly token?: string;
+  readonly runtimeToken?: string;
+  readonly identityToken?: string;
   readonly fetch?: typeof globalThis.fetch;
 }
 
@@ -34,44 +39,26 @@ export interface StartRunOptions {
   readonly idempotencyKey: string;
 }
 
-export interface IskraAPIErrorMetadata {
-  readonly title?: string | undefined;
-  readonly detail?: string | undefined;
-  readonly requestId?: string | undefined;
-  readonly retryAfter?: string | undefined;
-}
-
-export class IskraAPIError extends Error implements IskraAPIErrorMetadata {
-  readonly status: number;
-  readonly code: string;
-
-  readonly title?: string | undefined;
-  readonly detail?: string | undefined;
-  readonly requestId?: string | undefined;
-  readonly retryAfter?: string | undefined;
-
-  constructor(status: number, code: string, message: string, metadata: IskraAPIErrorMetadata = {}) {
-    super(message);
-    this.name = "IskraAPIError";
-    this.status = status;
-    this.code = code;
-    this.title = metadata.title;
-    this.detail = metadata.detail;
-    this.requestId = metadata.requestId;
-    this.retryAfter = metadata.retryAfter;
-  }
-}
-
 export class IskraClient {
   readonly #apiUrl: string;
   readonly #token: string;
+  readonly #identityToken: string | undefined;
+  readonly #runtimeToken: string | undefined;
   readonly #fetch: typeof globalThis.fetch;
 
   constructor(options: IskraClientOptions) {
     this.#apiUrl = options.apiUrl.replace(/\/+$/, "");
-    if (!this.#apiUrl || !options.token) throw new Error("apiUrl и token обязательны");
-    this.#token = options.token;
+    const runtimeToken = options.runtimeToken ?? process.env.ISKRA_APP_TOKEN;
+    const token = runtimeToken ?? options.token;
+    this.#runtimeToken = runtimeToken;
+    if (!this.#apiUrl || !token) throw new Error("apiUrl и token обязательны");
+    this.#token = token;
+    this.#identityToken = options.identityToken ?? (runtimeToken ? options.token : undefined);
     this.#fetch = options.fetch ?? globalThis.fetch;
+  }
+
+  apps(appId: string, options: AppsTargetOptions): AppsClient {
+    return createAppsClient(this.#apiUrl, this.#runtimeToken, this.#fetch, appId, options);
   }
 
   async run<TOutput = unknown>(input: unknown, options: StartRunOptions): Promise<HeadlessResponse<TOutput>> {
@@ -155,6 +142,7 @@ export class IskraClient {
       authorization: `Bearer ${this.#token}`,
       ...extraHeaders,
     };
+    if (this.#identityToken) headers["x-iskra-identity"] = this.#identityToken;
     if (body !== undefined) headers["content-type"] = "application/json";
     const response = await this.#fetch(`${this.#apiUrl}${path}`, {
       method,

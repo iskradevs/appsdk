@@ -1,0 +1,17 @@
+[
+  {
+    "name": "0",
+    "body": "  { \"name\": \"<Мир> & co\", \"n\": 1e0 }  \n",
+    "sha256": "ba0c663723f4fffc151589e49b9b2dc84817822db8d6755aa80ea415b63e30c0"
+  },
+  {
+    "name": "1",
+    "body": "{\"n\":1}",
+    "sha256": "2bfd14f43d17fc7cea24e0917a8879b4b2f880b8baeec1b9d90fbaad655e71bd"
+  },
+  {
+    "name": "2",
+    "body": "{\"n\":1.0}",
+    "sha256": "3b6b06ecd1c968c8e738e0f11c4bb361fca80a9a694de22fe66a05286afbd081"
+  }
+]

@@ -68,6 +68,8 @@ interface CollectState {
 }
 
 export interface PackSourceArchiveOptions {
+  /** Author inputs resolved by the SDK build; every input must be packed. */
+  readonly buildInputs?: readonly string[];
   /**
    * Requires Linux `/proc/self/fd` path recovery. Defaults to true on Linux
    * and false on other platforms.
@@ -117,6 +119,13 @@ export async function packSourceArchive(
   }
   state.files.sort((left, right) => compareSourceNames(left.name, right.name));
   enforceLimits(state.files);
+  const packedPaths = new Set(state.files.map((file) => join(root, file.name)));
+  for (const input of options.buildInputs ?? []) {
+    const actual = await realpath(input);
+    if (!packedPaths.has(actual)) {
+      throw sourceProjectIncomplete(root, actual);
+    }
+  }
   const files = await snapshotSourceEntries(root, state.files);
 
   if (requireStableDescriptors) {
@@ -191,6 +200,27 @@ export async function packSourceArchive(
       "source archive failed during temporary lifecycle",
     );
   }
+}
+
+/**
+ * Keeps import spellings inside the same trees/exclusions as collect().
+ * Canonical build inputs are still checked against the actual collected files.
+ * This also excludes resolution through an unarchived directory package.json
+ * or a root symlink whose canonical target happens to be an archived module.
+ */
+export function assertSourceReferencePath(root: string, path: string): void {
+  const name = relative(root, path);
+  const inSourceTree = sourceRoots.some(
+    (sourceRoot) => name === sourceRoot ||
+      (sourceRoot !== "app.json" && name.startsWith(`${sourceRoot}${sep}`)),
+  );
+  if (!inSourceTree || forbiddenSourcePath(name)) throw sourceProjectIncomplete(root, path);
+}
+
+function sourceProjectIncomplete(root: string, path: string): Error {
+  const name = relative(root, path).split(sep).join("/") || ".";
+  const error = new Error(`source_project_incomplete: ${name}. Перенесите модуль в src и повторите сборку`);
+  return Object.assign(error, { code: "source_project_incomplete", path: name });
 }
 
 export function compareSourceNames(left: string, right: string): number {

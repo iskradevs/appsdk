@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 
 import { IskraAPIError, IskraClient, isInteractionRequired } from "../dist/index.js";
 
@@ -70,7 +70,11 @@ test("headless client exposes polling cursor and cancellation", async () => {
       paths.push(`${init.method} ${url}`);
       return new Response(
         JSON.stringify(
-          url.includes("after=") ? { status: "running", next_after: 7, events: [] } : { status: "cancelled" },
+          url.includes("after=") ? {
+            run_id: "run/1", conversation_id: "conversation-1", status: "running", next_after: 7,
+            events: [{ seq: 7, ts: "2026-01-01T00:00:00Z", kind: "progress", data: { text: "working" } }],
+            result: { text: "partial" }, error: null,
+          } : { run_id: "run/1", status: "cancelled" },
         ),
         {
           status: 200,
@@ -80,8 +84,13 @@ test("headless client exposes polling cursor and cancellation", async () => {
     },
   });
   const status = await client.getRun("run/1", 3);
-  await client.cancelRun("run/1");
-  assert.equal(status.nextAfter, 7);
+  const cancelled = await client.cancelRun("run/1");
+  assert.deepEqual(status, {
+    runId: "run/1", conversationId: "conversation-1", status: "running", nextAfter: 7,
+    events: [{ seq: 7, ts: "2026-01-01T00:00:00Z", kind: "progress", data: { text: "working" } }],
+    result: { text: "partial" }, error: null,
+  });
+  assert.deepEqual(cancelled, { runId: "run/1", status: "cancelled", events: [], nextAfter: 0 });
   assert.deepEqual(paths, ["GET http://api/api/v1/runs/run%2F1?after=3", "DELETE http://api/api/v1/runs/run%2F1"]);
 });
 
@@ -123,8 +132,9 @@ test("headless client exposes the actual snake_case interaction wire", async () 
   );
 });
 
-test("progress aborts an in-flight getRun fetch", async () => {
+test("progress aborts an in-flight getRun fetch", { timeout: 5000 }, async () => {
   const controller = new AbortController();
+  const entered = Promise.withResolvers();
   let receivedSignal;
   const client = new IskraClient({
     apiUrl: "http://api",
@@ -132,6 +142,7 @@ test("progress aborts an in-flight getRun fetch", async () => {
     fetch: async (_url, init) => {
       receivedSignal = init.signal;
       if (!init.signal) throw new Error("polling fetch did not receive signal");
+      entered.resolve();
       return await new Promise((_resolve, reject) => {
         init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
       });
@@ -139,25 +150,16 @@ test("progress aborts an in-flight getRun fetch", async () => {
   });
 
   const pending = client.progress("run-1", { signal: controller.signal }).next();
-  await Promise.resolve();
-  controller.abort(new Error("stop polling"));
-  await assert.rejects(pending, /stop polling/);
-  assert.equal(receivedSignal, controller.signal);
+  await entered.promise;
+  const reason = new Error("stop polling");
+  controller.abort(reason);
+  await assert.rejects(pending, (error) => error === reason);
+  assert.equal(receivedSignal.aborted, true);
+  assert.equal(receivedSignal.reason, reason);
 });
 
 test("progress delay removes its abort listener after the timer fires", async () => {
-  let listeners = 0;
-  const signal = {
-    aborted: false,
-    reason: undefined,
-    throwIfAborted() {},
-    addEventListener() {
-      listeners += 1;
-    },
-    removeEventListener() {
-      listeners -= 1;
-    },
-  };
+  const { signal } = new AbortController();
   let polls = 0;
   const client = new IskraClient({
     apiUrl: "http://api",
@@ -175,7 +177,9 @@ test("progress delay removes its abort listener after the timer fires", async ()
   const progress = client.progress("run-1", { intervalMs: 1, signal });
   assert.equal((await progress.next()).value.status, "running");
   assert.equal((await progress.next()).value.status, "completed");
-  assert.equal(listeners, 0);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+  assert.deepEqual(await progress.next(), { value: undefined, done: true });
+  assert.equal(polls, 2);
 });
 
 async function withErrorServer(t, status, payload, headers = {}) {
@@ -228,9 +232,16 @@ for (const [status, code, action] of [
   });
 }
 
-test("Problem uses HTTP status, body request ID and raw HTTP-date Retry-After", async (t) => {
+function errorResponseClient(status, payload, headers = {}) {
+  return new IskraClient({
+    apiUrl: "http://api", token: "viewer.jwt",
+    fetch: async () => Response.json(payload, { status, headers }),
+  });
+}
+
+test("Problem uses HTTP status, body request ID and raw HTTP-date Retry-After", async () => {
   const date = "Wed, 21 Oct 2026 07:28:00 GMT";
-  const { client } = await withErrorServer(t, 503, {
+  const client = errorResponseClient(503, {
     status: 200, code: "temporarily_unavailable", title: "Please wait", detail: "Try later",
     request_id: "body-id",
   }, { "X-Request-ID": "", "Retry-After": date });
@@ -246,8 +257,8 @@ test("Problem uses HTTP status, body request ID and raw HTTP-date Retry-After", 
   });
 });
 
-test("native error envelope takes priority over Problem code and message", async (t) => {
-  const { client } = await withErrorServer(t, 409, {
+test("API error envelope takes priority over Problem code and message", async () => {
+  const client = errorResponseClient(409, {
     error: { code: "version_exists", message: "Existing version" },
     code: "other", detail: "Other detail", title: "Other title", request_id: "native-id",
   });
@@ -260,8 +271,8 @@ test("native error envelope takes priority over Problem code and message", async
   });
 });
 
-test("empty or non-string Problem fields keep the HTTP fallback", async (t) => {
-  const { client } = await withErrorServer(t, 502, {
+test("empty or non-string Problem fields keep the HTTP fallback", async () => {
+  const client = errorResponseClient(502, {
     code: "", title: "", detail: 42, request_id: "",
   });
   await assert.rejects(client.run({}, { idempotencyKey: "empty-1" }), (error) => {
@@ -299,4 +310,24 @@ test("IskraAPIError keeps the three-argument constructor and optional metadata",
   assert.equal(extended.detail, "");
   assert.equal(extended.requestId, "constructor-id");
   assert.equal(extended.retryAfter, "5");
+});
+
+test("runtime credential authenticates app and signed actor travels separately", async () => {
+  const old = process.env.ISKRA_APP_TOKEN;
+  process.env.ISKRA_APP_TOKEN = "app_runtime_test";
+  try {
+    const calls = [];
+    const client = new IskraClient({apiUrl:"http://iskra-api:8091/__iskra",token:"signed.actor",fetch:async (url,init)=>{
+      calls.push(init.headers); return Response.json({status:"completed"});
+    }});
+    await client.run({}, {idempotencyKey:"actor"});
+    assert.equal(calls[0].authorization,"Bearer app_runtime_test");
+    assert.equal(calls[0]["x-iskra-identity"],"signed.actor");
+    const background = new IskraClient({apiUrl:"http://iskra-api:8091/__iskra",fetch:async (url,init)=>{
+      assert.equal(init.headers.authorization,"Bearer app_runtime_test");
+      assert.equal(init.headers["x-iskra-identity"],undefined);
+      return Response.json({status:"completed"});
+    }});
+    await background.run({}, {idempotencyKey:"background"});
+  } finally { if(old===undefined) delete process.env.ISKRA_APP_TOKEN; else process.env.ISKRA_APP_TOKEN=old; }
 });

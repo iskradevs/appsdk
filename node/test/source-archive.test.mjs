@@ -32,22 +32,14 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-function zipEntryNames(bytes) {
-  const names = [];
-  for (let offset = 0; offset + 46 <= bytes.length;) {
-    if (bytes.readUInt32LE(offset) !== 0x02014b50) {
-      offset += 1;
-      continue;
-    }
-    const nameLength = bytes.readUInt16LE(offset + 28);
-    const extraLength = bytes.readUInt16LE(offset + 30);
-    const commentLength = bytes.readUInt16LE(offset + 32);
-    names.push(
-      bytes.subarray(offset + 46, offset + 46 + nameLength).toString("utf8"),
-    );
-    offset += 46 + nameLength + extraLength + commentLength;
+async function assertArchiveFiles(output, expected) {
+  await execFileAsync("unzip", ["-t", output]);
+  const { stdout } = await execFileAsync("unzip", ["-Z1", output]);
+  assert.deepEqual(stdout.trimEnd().split("\n").sort(), Object.keys(expected).sort());
+  for (const [name, bytes] of Object.entries(expected)) {
+    const { stdout: actual } = await execFileAsync("unzip", ["-p", output, name], { encoding: "buffer" });
+    assert.deepEqual(actual, bytes, `archive payload ${name}`);
   }
-  return names;
 }
 
 async function createProject(t, prefix) {
@@ -55,7 +47,7 @@ async function createProject(t, prefix) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const project = join(root, "project");
   await mkdir(join(project, "src"), { recursive: true });
-  await writeFile(join(project, "app.json"), "{}\n");
+  await writeFile(join(project, "app.json"), JSON.stringify({ name: "notes", version: "0.1.0", entry: "server.js", health: true, access: "private", storage: { kind: "sqlite" } }));
   await writeFile(join(project, "src", "server.ts"), "export {};\n");
   return { root, project, output: join(root, "source.zip") };
 }
@@ -82,44 +74,48 @@ async function createMany(count, create) {
 async function assertAtomicFailure(project, output, pattern) {
   const previous = Buffer.from("previous-good-archive");
   await writeFile(output, previous);
+  const before = await readdir(dirname(output));
   await assert.rejects(() => packSourceArchive(project, output), pattern);
   assert.deepEqual(await readFile(output), previous);
-  const temporaryPrefix = `${basename(output)}.tmp-`;
-  const residue = (await readdir(dirname(output))).filter((name) =>
-    name.startsWith(temporaryPrefix),
-  );
-  assert.deepEqual(residue, []);
+  await assertDirectoryEntries(dirname(output), before);
 }
 
-function waitForTemporary(directory, outputName) {
-  const prefix = `${outputName}.tmp-`;
-  return new Promise((resolve, reject) => {
+async function waitForTemporary(directory) {
+  const before = new Set(await readdir(directory));
+  const created = new Promise((resolve, reject) => {
     const watcher = watch(directory, { persistent: false });
     const timer = setTimeout(() => {
       watcher.close();
-      reject(new Error(`temporary archive ${prefix} was not created`));
+      reject(new Error(`temporary archive was not created in ${directory}`));
     }, 5_000);
     watcher.once("error", (error) => {
       clearTimeout(timer);
       watcher.close();
       reject(error);
     });
-    watcher.on("change", (_event, filename) => {
+    watcher.on("change", async (_event, filename) => {
       const name = filename?.toString();
-      if (!name?.startsWith(prefix)) return;
+      if (!name || before.has(name)) return;
+      const path = join(directory, name);
+      try {
+        if (!(await lstat(path)).isFile()) return;
+      } catch (error) {
+        if (error?.code === "ENOENT") return;
+        clearTimeout(timer);
+        watcher.close();
+        reject(error);
+        return;
+      }
       clearTimeout(timer);
       watcher.close();
-      resolve(join(directory, name));
+      resolve(path);
     });
   });
+  return { created };
 }
 
-async function assertNoTemporary(directory, outputName) {
-  const prefix = `${outputName}.tmp-`;
-  assert.deepEqual(
-    (await readdir(directory)).filter((name) => name.startsWith(prefix)),
-    [],
-  );
+async function assertDirectoryEntries(directory, expected) {
+  assert.deepEqual((await readdir(directory)).sort(), [...expected].sort());
 }
 
 test("source archive exports the exact safety limits", () => {
@@ -160,17 +156,18 @@ test("source archive is deterministic and contains only the authoring allowlist"
     "dependency",
   );
 
+  const expected = {
+    "app.json": await readFile(join(project, "app.json")),
+    "src/server.ts": Buffer.from("export {};\n"),
+    "static/index.html": Buffer.from("ok"),
+  };
   const first = join(root, "first.zip");
   const second = join(root, "second.zip");
   await packSourceArchive(project, first);
   await packSourceArchive(project, second);
 
   assert.deepEqual(await readFile(first), await readFile(second));
-  assert.deepEqual(zipEntryNames(await readFile(first)), [
-    "app.json",
-    "src/server.ts",
-    "static/index.html",
-  ]);
+  await assertArchiveFiles(first, expected);
 });
 
 test("source archive bytes do not depend on the process timezone", async (t) => {
@@ -259,26 +256,25 @@ test("source archive rejects a source atomically swapped after preflight", async
   const previous = Buffer.from("previous-good-archive");
   await writeFile(output, previous);
 
-  const temporarySeen = waitForTemporary(root, basename(output));
+  const { created: temporarySeen } = await waitForTemporary(root);
   const packing = packSourceArchive(project, output);
   const rejection = assert.rejects(packing, /source entry changed/i);
   void rejection.catch(() => undefined);
-  await temporarySeen;
-  await rename(replacement, source);
-  await rejection;
+  try {
+    await temporarySeen;
+    await rename(replacement, source);
+  } finally {
+    await rejection;
+  }
 
   assert.deepEqual(await readFile(output), previous);
-  await assertNoTemporary(root, basename(output));
+  await assertDirectoryEntries(root, ["project", "outside.ts", basename(output)]);
 });
 
 test("source archive rejects an equal-size in-place source rewrite", async (t) => {
   const { project, output } = await createProject(
     t,
     "iskra-app-source-in-place-",
-  );
-  await writeSparse(
-    join(project, "src", "a-large.bin"),
-    SOURCE_MAX_ENTRY_BYTES,
   );
   const source = join(project, "src", "z.ts");
   const initial = Buffer.from("SAFE");
@@ -426,7 +422,7 @@ test("source archive rejects queued source errors without an uncaught exception"
     process.stdout.write("rejected\\n");
   `;
 
-  const temporarySeen = waitForTemporary(root, basename(output));
+  const { created: temporarySeen } = await waitForTemporary(root);
   const child = execFileAsync(
     process.execPath,
     ["--input-type=module", "--eval", script],
@@ -435,9 +431,13 @@ test("source archive rejects queued source errors without an uncaught exception"
     (result) => ({ result }),
     (error) => ({ error }),
   );
-  await temporarySeen;
-  await rm(queued);
-  const outcome = await child;
+  let outcome;
+  try {
+    await temporarySeen;
+    await rm(queued);
+  } finally {
+    outcome = await child;
+  }
 
   assert.equal(
     outcome.error,
@@ -446,7 +446,7 @@ test("source archive rejects queued source errors without an uncaught exception"
   );
   assert.equal(outcome.result.stdout, "rejected\n");
   assert.deepEqual(await readFile(output), previous);
-  await assertNoTemporary(root, basename(output));
+  await assertDirectoryEntries(root, ["project", basename(output)]);
 });
 
 test("source archive rejects special entries", async (t) => {
@@ -580,18 +580,21 @@ test("source archive rejects an output parent swapped after temp creation", asyn
   await symlink(firstParent, outputLink, "dir");
   await symlink(secondParent, replacementLink, "dir");
 
-  const temporarySeen = waitForTemporary(firstParent, outputName);
+  const { created: temporarySeen } = await waitForTemporary(firstParent);
   const packing = packSourceArchive(project, join(outputLink, outputName));
   const rejection = assert.rejects(packing, /output parent changed/i);
   void rejection.catch(() => undefined);
-  await temporarySeen;
-  await rename(replacementLink, outputLink);
-  await rejection;
+  try {
+    await temporarySeen;
+    await rename(replacementLink, outputLink);
+  } finally {
+    await rejection;
+  }
 
   assert.deepEqual(await readFile(join(firstParent, outputName)), previous);
   assert.deepEqual(await readFile(join(secondParent, outputName)), previous);
-  await assertNoTemporary(firstParent, outputName);
-  await assertNoTemporary(secondParent, outputName);
+  await assertDirectoryEntries(firstParent, [outputName]);
+  await assertDirectoryEntries(secondParent, [outputName]);
 });
 
 test("source archive removes its temporary after the output directory moves", async (t) => {
@@ -615,19 +618,22 @@ test("source archive removes its temporary after the output directory moves", as
   await mkdir(outputParent);
   await writeFile(output, previous);
 
-  const temporarySeen = waitForTemporary(outputParent, outputName);
+  const { created: temporarySeen } = await waitForTemporary(outputParent);
   const packing = packSourceArchive(project, output);
   const rejection = assert.rejects(packing, /output parent changed/i);
   void rejection.catch(() => undefined);
-  await temporarySeen;
-  await rename(outputParent, movedParent);
-  await mkdir(outputParent);
-  await rejection;
+  try {
+    await temporarySeen;
+    await rename(outputParent, movedParent);
+    await mkdir(outputParent);
+  } finally {
+    await rejection;
+  }
 
   assert.deepEqual(await readFile(join(movedParent, outputName)), previous);
   await assert.rejects(() => readFile(output), /ENOENT|no such file/i);
-  await assertNoTemporary(outputParent, outputName);
-  await assertNoTemporary(movedParent, outputName);
+  await assertDirectoryEntries(outputParent, []);
+  await assertDirectoryEntries(movedParent, [outputName]);
 });
 
 test("source archive preserves its destination when temporary close fails", async (t) => {
@@ -649,7 +655,8 @@ test("source archive preserves its destination when temporary close fails", asyn
     import assert from "node:assert/strict";
     import { mock } from "node:test";
     import * as fs from "node:fs/promises";
-    import { basename } from "node:path";
+    import { dirname } from "node:path";
+    import { constants } from "node:fs";
 
     mock.module("node:fs/promises", {
       exports: {
@@ -657,9 +664,10 @@ test("source archive preserves its destination when temporary close fails", asyn
         open: async (path, ...args) => {
           const handle = await fs.open(path, ...args);
           if (
-            basename(String(path)).startsWith(
-              ${JSON.stringify(`${basename(output)}.tmp-`)},
-            )
+            dirname(String(path)) === ${JSON.stringify(dirname(output))} &&
+            typeof args[0] === "number" &&
+            (args[0] & constants.O_CREAT) !== 0 &&
+            (args[0] & constants.O_EXCL) !== 0
           ) {
             const close = handle.close.bind(handle);
             let closeAttempts = 0;
@@ -691,10 +699,8 @@ test("source archive preserves its destination when temporary close fails", asyn
     );
     assert.deepEqual(await fs.readFile(${JSON.stringify(output)}), previous);
     assert.deepEqual(
-      (await fs.readdir(${JSON.stringify(root)})).filter((name) =>
-        name.startsWith("${basename(output)}.tmp-"),
-      ),
-      [],
+      (await fs.readdir(${JSON.stringify(root)})).sort(),
+      ["project", ${JSON.stringify(basename(output))}].sort(),
     );
     process.stdout.write("close-failure-preserved\\n");
   `;
@@ -732,7 +738,8 @@ test("source archive does not remove a replaced temporary during cleanup", async
     import assert from "node:assert/strict";
     import { mock } from "node:test";
     import * as fs from "node:fs/promises";
-    import { basename } from "node:path";
+    import { basename, dirname } from "node:path";
+    import { constants } from "node:fs";
 
     let replacementPath;
     mock.module("node:fs/promises", {
@@ -741,9 +748,10 @@ test("source archive does not remove a replaced temporary during cleanup", async
         open: async (path, ...args) => {
           const handle = await fs.open(path, ...args);
           if (
-            basename(String(path)).startsWith(
-              ${JSON.stringify(`${basename(output)}.tmp-`)},
-            )
+            dirname(String(path)) === ${JSON.stringify(dirname(output))} &&
+            typeof args[0] === "number" &&
+            (args[0] & constants.O_CREAT) !== 0 &&
+            (args[0] & constants.O_EXCL) !== 0
           ) {
             const close = handle.close.bind(handle);
             let closeAttempts = 0;
@@ -791,6 +799,10 @@ test("source archive does not remove a replaced temporary during cleanup", async
     );
     assert.equal(await fs.readFile(replacementPath, "utf8"), "replacement-sentinel");
     assert.ok((await fs.stat(\`\${replacementPath}.moved\`)).size > 0);
+    assert.deepEqual(
+      (await fs.readdir(${JSON.stringify(dirname(output))})).sort(),
+      ["project", ${JSON.stringify(basename(output))}, basename(replacementPath), \`\${basename(replacementPath)}.moved\`].sort(),
+    );
     process.stdout.write("replacement-preserved\\n");
   `;
 
@@ -813,6 +825,10 @@ test("source archive can pack without stable descriptor paths", async (t) => {
     t,
     "iskra-app-source-path-fallback-",
   );
+  const expected = {
+    "app.json": await readFile(join(project, "app.json")),
+    "src/server.ts": Buffer.from("export {};\n"),
+  };
   const archiveModule = pathToFileURL(
     join(
       dirname(fileURLToPath(import.meta.url)),
@@ -857,10 +873,8 @@ test("source archive can pack without stable descriptor paths", async (t) => {
     );
     assert.ok((await fs.stat(${JSON.stringify(output)})).size > 0);
     assert.deepEqual(
-      (await fs.readdir(${JSON.stringify(root)})).filter((name) =>
-        name.startsWith("${basename(output)}.tmp-"),
-      ),
-      [],
+      (await fs.readdir(${JSON.stringify(root)})).sort(),
+      ["project", ${JSON.stringify(basename(output))}].sort(),
     );
     process.stdout.write("path-fallback-packed\\n");
   `;
@@ -877,6 +891,7 @@ test("source archive can pack without stable descriptor paths", async (t) => {
     { timeout: 10_000 },
   );
   assert.equal(result.stdout, "path-fallback-packed\n");
+  await assertArchiveFiles(output, expected);
 });
 
 test("source archive rejects unavailable stable descriptor paths before temp creation", async (t) => {
@@ -934,10 +949,8 @@ test("source archive rejects unavailable stable descriptor paths before temp cre
     );
     assert.deepEqual(await fs.readFile(${JSON.stringify(output)}), previous);
     assert.deepEqual(
-      (await fs.readdir(${JSON.stringify(root)})).filter((name) =>
-        name.startsWith("${basename(output)}.tmp-"),
-      ),
-      [],
+      (await fs.readdir(${JSON.stringify(root)})).sort(),
+      ["project", ${JSON.stringify(basename(output))}].sort(),
     );
     process.stdout.write("rejected-before-temp\\n");
   `;
@@ -975,6 +988,10 @@ test("source-pack CLI resolves and prints custom and default outputs", async (t)
     "dist",
     "cli.js",
   );
+  const expected = {
+    "app.json": await readFile(join(project, "app.json")),
+    "src/server.ts": Buffer.from("export {};\n"),
+  };
   const customOutput = join(root, "custom-source.zip");
   const custom = await execFileAsync(
     process.execPath,
@@ -985,10 +1002,7 @@ test("source-pack CLI resolves and prints custom and default outputs", async (t)
     await realpath(custom.stdout.trim()),
     await realpath(customOutput),
   );
-  assert.deepEqual(zipEntryNames(await readFile(customOutput)), [
-    "app.json",
-    "src/server.ts",
-  ]);
+  await assertArchiveFiles(customOutput, expected);
 
   const expectedDefault = `${project}-source.zip`;
   const defaultResult = await execFileAsync(
@@ -1000,8 +1014,5 @@ test("source-pack CLI resolves and prints custom and default outputs", async (t)
     await realpath(defaultResult.stdout.trim()),
     await realpath(expectedDefault),
   );
-  assert.deepEqual(zipEntryNames(await readFile(expectedDefault)), [
-    "app.json",
-    "src/server.ts",
-  ]);
+  await assertArchiveFiles(expectedDefault, expected);
 });

@@ -5,3 +5,6 @@ export * from "./primitives.js";
 export * from "./starter.js";
 export * from "./ui.js";
 export * from "./viewer.js";
+export * from "./app-api.js";
+export { openAppApiDatabase, type AppApiDatabase } from "./app-api-sqlite.js";
+export { AppsAPIError, type AppsClient, type AppsMethodClient, type AppsTargetOptions, type AppsListOptions, type AppsCallOptions, type AppsRetryOptions, type AppsAPICatalog, type AppsAPIMethod, type AppsAPIConnection } from "./apps-client.js";

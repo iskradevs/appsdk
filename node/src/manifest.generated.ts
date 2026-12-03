@@ -28,6 +28,12 @@ export interface AppManifest {
     kind: "sqlite";
   };
   /**
+   * Подключение AppBridge: SDK публикует описание и защищённые обработчики внутреннего API.
+   */
+  api?: {
+    kind: "openapi-3.1";
+  };
+  /**
    * Декларация секретных слотов приложения.
    */
   secrets?: {

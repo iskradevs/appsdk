@@ -28,14 +28,33 @@ function token(override = {}, headerOverride = {}) {
 }
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-const jwks = { keys: [{ ...publicKey.export({ format: "jwk" }), kid: "test", alg: "EdDSA", use: "sig" }] };
+const jwks = {
+  keys: [{ ...publicKey.export({ format: "jwk" }), kid: "test", alg: "EdDSA", use: "sig" }],
+};
 
 test("viewer JWT принимает только EdDSA, issuer и единственную app audience", async () => {
   const identity = await verifyViewerIdentity(token(), { appId, jwks });
-  assert.deepEqual(identity, { profileId, sessionId: sid, organizationId: null, displayName: "Иван" });
+  assert.deepEqual(identity, {
+    profileId,
+    sessionId: sid,
+    organizationId: null,
+    displayName: "Иван",
+  });
+
+  const [header, payload, signature] = token().split(".");
+  const alteredClaims = {
+    ...JSON.parse(Buffer.from(payload, "base64url").toString("utf8")),
+    sub: "55555555-5555-4555-8555-555555555555",
+  };
+  const alteredPayload = Buffer.from(JSON.stringify(alteredClaims)).toString("base64url");
+  await assert.rejects(() =>
+    verifyViewerIdentity(`${header}.${alteredPayload}.${signature}`, { appId, jwks }),
+  );
 
   await assert.rejects(() => verifyViewerIdentity(token({ iss: "other" }), { appId, jwks }));
-  await assert.rejects(() => verifyViewerIdentity(token({ aud: [appId, "other"] }), { appId, jwks }));
+  await assert.rejects(() =>
+    verifyViewerIdentity(token({ aud: [appId, "other"] }), { appId, jwks }),
+  );
   await assert.rejects(() => verifyViewerIdentity(token({}, { alg: "HS256" }), { appId, jwks }));
 });
 
@@ -44,7 +63,10 @@ test("viewer JWT принимает подписанные UUID тестовых
   const org = "00000000-0000-0000-1000-000000000001";
   const identity = await verifyViewerIdentity(token({ sub, org }), { appId, jwks });
   assert.deepEqual(identity, {
-    profileId: sub, sessionId: sid, organizationId: org, displayName: "Иван",
+    profileId: sub,
+    sessionId: sid,
+    organizationId: org,
+    displayName: "Иван",
   });
   const privateProfile = "00000000-0000-0000-0000-000000000001";
   assert.equal(
@@ -55,8 +77,31 @@ test("viewer JWT принимает подписанные UUID тестовых
 
 test("viewer JWT отклоняет повреждённые идентификаторы в подписанных claims", async () => {
   for (const claim of ["sub", "sid", "org"]) {
-    for (const value of ["not-a-uuid", "00000000000000008000000000000001", "00000000-0000-0000-8000-00000000000z"]) {
+    for (const value of [
+      "not-a-uuid",
+      "00000000000000008000000000000001",
+      "00000000-0000-0000-8000-00000000000z",
+    ]) {
       await assert.rejects(() => verifyViewerIdentity(token({ [claim]: value }), { appId, jwks }));
     }
   }
+});
+
+test("guest identity verifies app binding without inventing a viewer profile", async () => {
+  const { verifyAppIdentity } = await import("../dist/viewer.js");
+  const guest = token({ actor_kind: "guest", sid: undefined, org: undefined, name: undefined });
+  assert.deepEqual(await verifyAppIdentity(guest, { appId, jwks }), {
+    kind: "guest",
+    subject: profileId,
+  });
+  await assert.rejects(() =>
+    verifyAppIdentity(guest, { appId: "44444444-4444-4444-8444-444444444444", jwks }),
+  );
+  await assert.rejects(() => verifyAppIdentity(token({ actor_kind: "owner" }), { appId, jwks }));
+  const guestWithViewerFields = token({ actor_kind: "guest" });
+  assert.deepEqual(await verifyAppIdentity(guestWithViewerFields, { appId, jwks }), {
+    kind: "guest",
+    subject: profileId,
+  });
+  await assert.rejects(() => verifyViewerIdentity(guestWithViewerFields, { appId, jwks }));
 });

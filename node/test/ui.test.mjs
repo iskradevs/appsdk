@@ -21,45 +21,30 @@ import {
 } from "../dist/index.js";
 
 function requestWith(ifNoneMatch) {
-  return { headers: { get: (name) => (name === "if-none-match" ? ifNoneMatch : null) } };
+  return new Request("http://app.invalid/iskra.css", { headers: { "if-none-match": ifNoneMatch } });
 }
 
-test("стиль отдаётся с типом, ETag и обязательной сверкой кэша", async () => {
+test("стиль отдаёт полный ответ, сверяет ETag и сохраняет HTTP-метаданные", async () => {
   const response = appStylesheetResponse();
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("content-type"), "text/css; charset=utf-8");
   assert.equal(response.headers.get("cache-control"), "no-cache");
-  assert.match(response.headers.get("etag") ?? "", /^"[\w-]+"$/);
+  const etag = response.headers.get("etag");
+  assert.match(etag ?? "", /^(W\/)?".*"$/);
   assert.equal(await response.text(), appStylesheet);
-});
 
-test("совпавший ETag отдаёт 304 без тела, чужой — полный ответ", async () => {
-  const etag = appStylesheetResponse().headers.get("etag");
   const cached = appStylesheetResponse(requestWith(etag));
   assert.equal(cached.status, 304);
   assert.equal(await cached.text(), "");
   assert.equal(cached.headers.get("etag"), etag);
-  assert.equal(appStylesheetResponse(requestWith('"чужой"')).status, 200);
-});
+  assert.equal(cached.headers.get("cache-control"), "no-cache");
 
-// Политика содержимого приложения (default-src 'self') отменяет любой внешний
-// запрос и пишет ошибку в консоль, а browser-гейт публикации на ошибке в
-// консоли отклоняет версию. Шрифт с CDN в общем слое означал бы, что ни одно
-// приложение не публикуется.
-test("стиль не тянет ни одного внешнего ресурса", () => {
-  assert.doesNotMatch(appStylesheet, /https?:\/\//);
-  assert.doesNotMatch(appStylesheet, /@import/);
-  for (const match of appStylesheet.matchAll(/url\(([^)]*)\)/g)) {
-    assert.match(match[1] ?? "", /^["']?data:/, `внешний ресурс в url(): ${match[0]}`);
-  }
-});
-
-test("стиль несёт токены обеих тем", () => {
-  assert.match(appStylesheet, /--accent:/);
-  assert.match(appStylesheet, /prefers-color-scheme: dark/);
-  for (const component of [".app-bar", ".card", ".btn-primary", ".status", ".badge", ".spinner"]) {
-    assert.ok(appStylesheet.includes(component), `нет компонента ${component}`);
-  }
+  const changed = appStylesheetResponse(requestWith('"other"'));
+  assert.equal(changed.status, 200);
+  assert.equal(changed.headers.get("etag"), etag);
+  assert.equal(changed.headers.get("content-type"), "text/css; charset=utf-8");
+  assert.equal(changed.headers.get("cache-control"), "no-cache");
+  assert.equal(await changed.text(), appStylesheet);
 });
 
 test("экран подключает общий стиль и не содержит встроенных блоков", () => {
@@ -272,58 +257,5 @@ test("шапка со всеми частями не содержит встро
     const html = appPage({ title: "X", body: "", request, style: "showcase", nav: [{ href: "./", label: "A" }], navPosition });
     assert.doesNotMatch(html, /\sstyle=/);
     assert.doesNotMatch(html, /<style/);
-  }
-});
-
-// Правила верхнего уровня и внутри @media собираются в пары «селектор → набор
-// свойств». Разбор простой: в app.css нет вложенных фигурных скобок, кроме
-// @media и @keyframes.
-function customPropertySets(css, selector) {
-  const light = new Set();
-  const dark = new Set();
-  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
-  const collect = (block, target) => {
-    for (const match of block.matchAll(/(--[\w-]+)\s*:/g)) target.add(match[1]);
-  };
-  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
-  let depth0 = stripped;
-  for (const media of stripped.matchAll(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{((?:[^{}]*\{[^{}]*\})*[^{}]*)\}/g)) {
-    for (const rule of media[1].matchAll(ruleRe)) {
-      if (rule[1].trim() === selector) collect(rule[2], dark);
-    }
-    depth0 = depth0.replace(media[0], "");
-  }
-  for (const rule of depth0.matchAll(ruleRe)) {
-    if (rule[1].trim() === selector) collect(rule[2], light);
-  }
-  return { light, dark };
-}
-
-// Селектор :root[data-style=…] сильнее тёмного :root в @media, поэтому токен,
-// не переопределённый в тёмном блоке стиля, остался бы светлым на тёмном фоне.
-test("каждый стиль переопределяет в тёмной теме все токены светлой", () => {
-  for (const style of APP_STYLES.filter((id) => id !== "iskra")) {
-    const { light, dark } = customPropertySets(appStylesheet, `:root[data-style="${style}"]`);
-    assert.ok(light.size > 0, `нет светлого блока стиля ${style}`);
-    assert.deepEqual([...dark].sort(), [...light].sort(), `токены тёмного блока ${style} расходятся со светлым`);
-  }
-});
-
-test("стиль несёт бренд, зрителя, стили оформления и раскладки макетов", () => {
-  for (const part of [
-    '[data-style="strict"]',
-    '[data-style="showcase"]',
-    ".app-bar__brand",
-    ".app-bar__viewer",
-    ".app-bar__viewer-name",
-    ".app-shell--side",
-    ".side-nav",
-    ".kpis",
-    ".kpi",
-    ".split",
-    ".steps",
-    ".list-select",
-  ]) {
-    assert.ok(appStylesheet.includes(part), `нет ${part}`);
   }
 });

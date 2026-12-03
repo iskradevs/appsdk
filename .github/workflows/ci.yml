@@ -20,6 +20,7 @@ jobs:
           node-version: 24.16.0
           cache: npm
           cache-dependency-path: node/package-lock.json
+      - run: npm install -g npm@12.2.1
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm test
       - run: npm pack
