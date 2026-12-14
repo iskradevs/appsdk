@@ -19,6 +19,7 @@ test('one frozen registry emits deterministic standard OpenAPI and canonical fix
     api.mount(app, { appId, jwks, manifestPath: f.manifestPath });
     const response = await app.request('/__iskra_app_api/openapi.json');
     assert.equal(response.status, 200);
+    assert.equal(response.headers.get('X-Iskra-App-API-Invocation-Sources'), 'api_key');
     assert.equal(await response.text(), api.documentBytes);
     assert.equal(hash(api.documentBytes), api.contractHash);
     const doc = JSON.parse(api.documentBytes), post = doc.paths['/__iskra_app_api/methods/clients.list'].post;
@@ -162,8 +163,8 @@ test('registration bounds method ids, count, title, input root and manifest capa
   }
 });
 test('signed HTTP invocation preserves app or profile actor independently from target owner', async t => {
-  for (const [kind, sourceKind] of [['app', 'runtime_app'], ['profile', 'private_chat']]) {
-    await t.test(kind, async () => {
+  for (const [kind, sourceKind] of [['app', 'runtime_app'], ['profile', 'private_chat'], ['profile', 'api_key']]) {
+    await t.test(sourceKind, async () => {
       let calls = 0, context;
       const api = registry((_args, ctx) => { calls++; context = ctx; return { ok: true }; }, { inputSchema: { type: 'object' } }), m = mounted(api);
       const claims = { actor_kind: kind, source_kind: sourceKind };
@@ -197,7 +198,7 @@ test('HTTP rejects unsigned, runtime, viewer, forged headers and wrong signed ta
     const now = Math.floor(Date.now() / 1000);
     // Граничные claims задают iat явно: fixture берёт iat в момент подписи,
     // и смена секунды после now сдвинула бы окно deadline_at на 1000 мс.
-    for (const claims of [{ iss: 'iskra-apps' }, { aud: appId }, { request_id: 'invalid' }, { owner_profile_id: 'invalid' }, { actor_kind: 'viewer' }, { action_key: 'contains whitespace' }, { action_key: 'x'.repeat(129) }, { extra: 'x'.repeat(16384) }, { iat: now + 60, exp: now + 75, deadline_at: (now + 60) * 1000 + 10000 }, { aud: [otherId] }, { aud: [appId, otherId] }, { app_version: '2.0.0' }, { api_version: '2' }, { operation_id: 'clients.update' }, { effect: 'write', action_key: 'a' }, { contract_hash: '0'.repeat(64) }, { body_hash: '0'.repeat(64) }, { sub: 'invalid' }, { actor_kind: 'profile', source_kind: 'runtime_app' }, { source_kind: 'private_chat' }, { iat: now - 30, exp: now - 15, deadline_at: (now - 30) * 1000 + 10000 }, { iat: now, exp: now + 16, deadline_at: now * 1000 + 10000 }, { iat: now, exp: now + 15, deadline_at: now * 1000 + 10001 }, { iat: now, exp: now + 15, deadline_at: now * 1000 - 1 }])
+    for (const claims of [{ iss: 'iskra-apps' }, { aud: appId }, { request_id: 'invalid' }, { owner_profile_id: 'invalid' }, { actor_kind: 'viewer' }, { action_key: 'contains whitespace' }, { action_key: 'x'.repeat(129) }, { extra: 'x'.repeat(16384) }, { iat: now + 60, exp: now + 75, deadline_at: (now + 60) * 1000 + 10000 }, { aud: [otherId] }, { aud: [appId, otherId] }, { app_version: '2.0.0' }, { api_version: '2' }, { operation_id: 'clients.update' }, { effect: 'write', action_key: 'a' }, { contract_hash: '0'.repeat(64) }, { body_hash: '0'.repeat(64) }, { sub: 'invalid' }, { actor_kind: 'profile', source_kind: 'runtime_app' }, { source_kind: 'private_chat' }, { source_kind: 'api_key' }, { iat: now - 30, exp: now - 15, deadline_at: (now - 30) * 1000 + 10000 }, { iat: now, exp: now + 16, deadline_at: now * 1000 + 10000 }, { iat: now, exp: now + 15, deadline_at: now * 1000 + 10001 }, { iat: now, exp: now + 15, deadline_at: now * 1000 - 1 }])
       assert.equal((await m.request('{}', claims)).status, 401, JSON.stringify(claims));
     for (const header of [{ kid: 'unknown' }, { typ: 'JWT' }, { jku: 'https://attacker.invalid/keys' }, { crit: ['fake'], fake: true }])
       assert.equal((await m.request('{}', {}, header)).status, 401);

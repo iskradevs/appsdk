@@ -7,6 +7,7 @@
   "service_path": "/__iskra_apps_api",
   "method_prefix": "/__iskra_app_api/methods/",
   "document_path": "/__iskra_app_api/openapi.json",
+  "invocation_sources_header": "X-Iskra-App-API-Invocation-Sources",
   "operation_pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
   "max_document_bytes": 262144,
   "max_probe_report_bytes": 1048576,

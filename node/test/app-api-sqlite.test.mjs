@@ -98,6 +98,30 @@ test('ledger isolates actor and owner and does not include app revision in actio
     m.close();
   }
 });
+test('profile writes replay only through the original authorization source', async () => {
+  const m = setup(increment);
+  try {
+    for (const [source, other, revision] of [['private_chat', 'api_key', 0], ['api_key', 'private_chat', 1]]) {
+      const body = JSON.stringify({ revision });
+      const write = sourceKind => m.request(body, { actor_kind: 'profile', source_kind: sourceKind, effect: 'write', action_key: source });
+      const first = await write(source);
+      assert.equal(first.status, 200);
+      assert.equal(await first.text(), String(revision + 1));
+
+      const conflict = await write(other);
+      assert.equal(conflict.status, 409);
+      assert.equal((await conflict.json()).code, 'action_conflict');
+
+      const replay = await write(source);
+      assert.equal(replay.status, 200);
+      assert.equal(await replay.text(), String(revision + 1));
+      assert.equal(m.value(), revision + 1);
+    }
+  }
+  finally {
+    m.close();
+  }
+});
 test('result validation, thrown handlers, Promise and nested transactions roll back business and ledger', async () => {
   for (const finish of [() => 'invalid result', () => { throw Error('private'); }, () => Promise.resolve(1), db => { db.exec('BEGIN'); return 1; }, db => { db.exec('SAVEPOINT authored'); return 1; }, db => {
       try {

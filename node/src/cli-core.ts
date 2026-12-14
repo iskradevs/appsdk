@@ -1,4 +1,3 @@
-import { builtinModules } from "node:module";
 import { createWriteStream } from "node:fs";
 import {
   cp,
@@ -23,6 +22,7 @@ import { z, type ZodType } from "zod";
 
 import { assertSourceReferencePath, packSourceArchive } from "./source-archive.js";
 import { parseManifest } from "./manifest.js";
+import { closedNodeBuiltins } from "./closed-node-builtins.js";
 import {
   APP_LAYOUTS,
   APP_STYLES,
@@ -34,7 +34,6 @@ import {
 
 const sdkRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const closedPackages = new Set(["@iskra/apps", "@hono/node-server", "hono", "zod"]);
-const builtins = new Set([...builtinModules, ...builtinModules.map((name) => `node:${name}`)]);
 const fixedZipTime = new Date("2000-01-01T00:00:00.000Z");
 const defaultPublicationTimeoutMs = 300_000;
 const maxPollBackoffMs = 30_000;
@@ -60,6 +59,7 @@ export interface AppAPIOptions {
 export interface PublishOptions extends AppAPIOptions {
   readonly appId?: string;
   readonly activate?: boolean;
+  readonly expectedBaseVersion?: string;
   readonly pollIntervalMs?: number;
 }
 export interface PublishResult {
@@ -393,13 +393,15 @@ export async function publishApp(
   const path = options.appId
     ? `/api/v1/apps/${encodeURIComponent(options.appId)}/versions`
     : "/api/v1/apps";
-  const query = `?activate=${options.activate === false ? "false" : "true"}`;
+  const query = new URLSearchParams({ activate: options.activate === false ? "false" : "true" });
+  if (options.expectedBaseVersion !== undefined)
+    query.set("expected_base_version", options.expectedBaseVersion);
   const knownIdentity = options.appId ? { appId: options.appId } : {};
   let response: Response;
   try {
     response = await fetchBeforePublicationDeadline(
       fetcher,
-      `${apiURL}${path}${query}`,
+      `${apiURL}${path}?${query}`,
       {
         method: "POST",
         redirect: "error",
@@ -894,7 +896,7 @@ function closedDependencyPlugin(
             sideEffects: importerPackageRoot ? resolved.sideEffects : true,
           };
         }
-        if (builtins.has(args.path)) return { path: args.path, external: true };
+        if (closedNodeBuiltins.has(args.path)) return { path: args.path, external: true };
         const packageName = packageOf(args.path);
         const importerPackageRoot = trustedPackageRoot(
           args.importer,

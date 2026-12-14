@@ -9,7 +9,7 @@ export interface AppApiContext {
   };
   /** Target App owner authorized by CORE, independently from the calling actor. */
   readonly ownerProfileId: string;
-  readonly sourceKind: 'runtime_app' | 'private_chat';
+  readonly sourceKind: 'runtime_app' | 'private_chat' | 'api_key';
   readonly requestId: string;
   readonly actionKey?: string;
   readonly deadlineAt: number;
@@ -114,7 +114,7 @@ export function createAppApiInvocationVerifier(options: AppApiInvocationOptions)
           reject();
       }
       else if (c.actor_kind === 'profile') {
-        if (c.source_kind !== 'private_chat')
+        if (c.source_kind !== 'private_chat' && c.source_kind !== 'api_key')
           reject();
       }
       else
@@ -125,7 +125,7 @@ export function createAppApiInvocationVerifier(options: AppApiInvocationOptions)
         reject();
       if (!Number.isSafeInteger(c.deadline_at) || Number(c.deadline_at) <= c.iat! * 1000 || Number(c.deadline_at) > c.iat! * 1000 + p.call_timeout_ms || Number(c.deadline_at) <= Date.now())
         reject();
-      const context: AppApiContext = Object.freeze({ actor: Object.freeze({ kind: c.actor_kind, ref: c.sub }), ownerProfileId: c.owner_profile_id, sourceKind: c.source_kind as 'runtime_app' | 'private_chat', requestId: c.request_id, ...typeof c.action_key === 'string' ? { actionKey: c.action_key } : {}, deadlineAt: Number(c.deadline_at), readOnly: effect === 'read', apiVersion: '1', operationId });
+      const context: AppApiContext = Object.freeze({ actor: Object.freeze({ kind: c.actor_kind, ref: c.sub }), ownerProfileId: c.owner_profile_id, sourceKind: c.source_kind, requestId: c.request_id, ...typeof c.action_key === 'string' ? { actionKey: c.action_key } : {}, deadlineAt: Number(c.deadline_at), readOnly: effect === 'read', apiVersion: '1', operationId });
       return Object.freeze({ context, bodyHash: c.body_hash, contractHash });
     }
     catch {

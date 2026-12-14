@@ -148,7 +148,9 @@ export function defineAppApi(definition: AppApiDefinition): AppApi {
     const apiUrl = options.apiUrl ?? process.env.ISKRA_API_URL;
     const verify = createAppApiInvocationVerifier({ appId, appVersion: manifest.version, ...apiUrl ? { apiUrl } : {}, ...options.jwks ? { jwks: options.jwks } : {} });
     const app = new Hono();
-    app.get(p.document_path, () => new Response(documentBytes, { headers: { 'content-type': 'application/json' } }));
+    app.get(p.document_path, () => new Response(documentBytes, {
+      headers: { 'content-type': 'application/json', [p.invocation_sources_header]: 'api_key' },
+    }));
     for (const [operationId, method] of registered) {
       app.post(`${p.method_prefix}${operationId}`, async (c) => {
         try {

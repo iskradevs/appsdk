@@ -1,6 +1,6 @@
 import { constants, DatabaseSync } from 'node:sqlite';
 import { appApiProfile as p } from './app-api-profile.generated.js';
-import { type VerifiedAppApiInvocation, requireAppApiDeadline } from './app-api-invocation.js';
+import { type VerifiedAppApiInvocation, appApiHash, requireAppApiDeadline } from './app-api-invocation.js';
 import { AppApiError } from './app-api-schema.js';
 type SQLInputValue = null | number | bigint | string | ArrayBufferView;
 type SQLOutputValue = null | number | bigint | string | Uint8Array;
@@ -80,11 +80,14 @@ export function runAppApiWrite(database: AppApiDatabase, invocation: VerifiedApp
   requireAppApiDeadline(invocation.context.deadlineAt);
   const c = invocation.context;
   const key = [c.actor.kind, c.actor.ref, c.ownerProfileId, c.apiVersion, c.operationId, c.actionKey!];
+  // Keep the action key shared across sources and bind the receipt to its source.
+  // Legacy SDKs can still replay their writes and reject receipts from API-key calls.
+  const bodyHash = c.sourceKind === 'api_key' ? appApiHash(`api_key:${invocation.bodyHash}`) : invocation.bodyHash;
   database.exec('BEGIN IMMEDIATE');
   try {
     const previous = database.prepare('SELECT body_hash,result_json FROM __iskra_api_actions WHERE actor_kind=? AND actor_ref=? AND owner_profile_id=? AND api_version=? AND operation_id=? AND action_key=?').get(...key);
     if (previous) {
-      if (previous.body_hash !== invocation.bodyHash)
+      if (previous.body_hash !== bodyHash)
         throw new AppApiError('action_conflict', 409);
       requireAppApiDeadline(c.deadlineAt);
       database.exec('COMMIT');
@@ -115,7 +118,7 @@ export function runAppApiWrite(database: AppApiDatabase, invocation: VerifiedApp
     const raw = serialize(result);
     if (Buffer.byteLength(raw) > p.max_result_bytes)
       throw new AppApiError('invalid_result', 500);
-    database.prepare('INSERT INTO __iskra_api_actions(actor_kind,actor_ref,owner_profile_id,api_version,operation_id,action_key,body_hash,contract_hash,result_json) VALUES(?,?,?,?,?,?,?,?,?)').run(...key, invocation.bodyHash, invocation.contractHash, raw);
+    database.prepare('INSERT INTO __iskra_api_actions(actor_kind,actor_ref,owner_profile_id,api_version,operation_id,action_key,body_hash,contract_hash,result_json) VALUES(?,?,?,?,?,?,?,?,?)').run(...key, bodyHash, invocation.contractHash, raw);
     requireAppApiDeadline(c.deadlineAt);
     database.exec('COMMIT');
     return raw;

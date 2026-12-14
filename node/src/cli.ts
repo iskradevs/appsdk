@@ -78,7 +78,7 @@ async function main(): Promise<void> {
       const parsed = parseArgs(
         command,
         args,
-        ["--path", "--api-url", "--output", "--app-id", "--bundle", "--source"],
+        ["--path", "--api-url", "--output", "--app-id", "--bundle", "--source", "--expected-base-version"],
         ["--closed", "--no-activate"],
       );
       const bundle = parsed.values.get("--bundle");
@@ -94,9 +94,11 @@ async function main(): Promise<void> {
       }
       const credentials = apiOptions(command, parsed);
       const appId = parsed.values.get("--app-id");
+      const expectedBaseVersion = parsed.values.get("--expected-base-version");
       const options = {
         ...credentials,
         ...(appId ? { appId } : {}),
+        ...(expectedBaseVersion !== undefined ? { expectedBaseVersion } : {}),
         activate: !parsed.switches.has("--no-activate"),
       };
       if (bundle !== undefined) {

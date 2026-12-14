@@ -259,3 +259,14 @@ test("empty optional appId preflights the create route used by publication", asy
   }, { appId: "" }));
   assert.equal(calls[1], "https://configured.test/api/v1/apps?activate=true");
 });
+
+
+test("publish forwards the expected base, including an explicit empty version", async () => {
+  for (const expectedBaseVersion of ["1.0.0+build", ""]) {
+    await publishApp(new Blob(["r"]), new Blob(["s"]), options(async (url, init) => {
+      if (init.method === "GET") return Response.json(sourceContract());
+      assert.equal(new URL(url).searchParams.get("expected_base_version"), expectedBaseVersion);
+      return accepted();
+    }, { appId: "notes", expectedBaseVersion }));
+  }
+});

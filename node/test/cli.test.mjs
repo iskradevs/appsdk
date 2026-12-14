@@ -266,6 +266,18 @@ test("closed build rejects undeclared left-pad import", async (t) => {
   );
 });
 
+test("closed build keeps the Node 24 builtin contract on both supported Node lines", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "iskra-sdk-closed-builtins-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await scaffoldApp(root, { name: "closed-builtins" });
+  const entry = join(root, "src/server.ts");
+  await writeFile(entry, 'import "node:sqlite";');
+  await builtApp(root, buildApp, "node:sqlite");
+
+  await writeFile(entry, 'import "node:ffi";');
+  await assert.rejects(() => buildApp(root, { closedDependencies: true }), /закрытый набор зависимостей/);
+});
+
 test("closed build rejects an absolute import outside the project", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "iskra-sdk-closed-absolute-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -940,6 +952,7 @@ test("CLI rejects unknown flags on authoring and publishing subcommands", async 
 });
 
 test("CLI publish prints durable identity when the probe fails", async (t) => {
+  let publishedURL;
   const server = createServer(async (request, response) => {
     if (request.url === "/api/openapi.json") { response.end(JSON.stringify(sourceContract())); return; }
     for await (const _ of request) {
@@ -947,6 +960,7 @@ test("CLI publish prints durable identity when the probe fails", async (t) => {
     }
     response.setHeader("content-type", "application/json");
     if (request.method === "POST") {
+      publishedURL = request.url;
       response.statusCode = 202;
       response.end(JSON.stringify({ id: "app-e2e", version: "0.1.0", state: "probing" }));
       return;
@@ -968,7 +982,10 @@ test("CLI publish prints durable identity when the probe fails", async (t) => {
 
   const failure = await execFileAsync(
     process.execPath,
-    [join(sdkRoot, "dist", "cli.js"), "publish", "--path", project, "--closed"],
+    [
+      join(sdkRoot, "dist", "cli.js"), "publish", "--path", project, "--closed",
+      "--app-id", "app-e2e", "--expected-base-version", "0.0.1",
+    ],
     {
       env: {
         ...process.env,
@@ -980,6 +997,7 @@ test("CLI publish prints durable identity when the probe fails", async (t) => {
     () => assert.fail("publish обязан завершиться ошибкой"),
     (error) => error,
   );
+  assert.equal(publishedURL, "/api/v1/apps/app-e2e/versions?activate=true&expected_base_version=0.0.1");
   assert.equal(failure.code, 1);
   assert.match(failure.stderr, /проверка публикации не пройдена/);
   const structured = JSON.parse(failure.stdout.trim().split("\n").at(-1));
