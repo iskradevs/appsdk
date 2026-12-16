@@ -2,10 +2,10 @@
 
 `@iskra/apps` — SDK и CLI для приложений, которые публикуются и работают в
 Искре. Для разработки нужны **Node.js 24.15+** в ветке 24 или **Node.js 26.15+**
-в ветке 26, **npm 12.2.1**, TypeScript и ESM. Приложение получает собственный
+в ветке 26, **npm 12.2.3**, TypeScript и ESM. Приложение получает собственный
 каталог `/data`, базовый URL path и доступ к API Искры от среды исполнения.
 
-Preview **0.1.8** включает Hono 5.0.1 и TypeScript 7.0.2.
+Preview **0.1.9** включает Hono 5.0.1 и TypeScript 7.0.2.
 Поддерживаются вызовы AppBridge по ручному API-ключу.
 Приложение получает подписанный источник вызова и профиль ключа отдельно
 от владельца цели. Для публикации нужны runtime ZIP и авторский source ZIP.
@@ -14,14 +14,14 @@ SDK проверяет совместимость установки до пуб
 
 ## Установка и первое приложение
 
-В каталоге разработки установите проверенный tarball Apps SDK 0.1.8.
+В каталоге разработки установите проверенный tarball Apps SDK 0.1.9.
 Его можно собрать командой `npm pack` после `npm ci` в каталоге с
-`package.json` SDK версии 0.1.8. Если выпуск уже опубликован, скачайте tarball и
+`package.json` SDK версии 0.1.9. Если выпуск уже опубликован, скачайте tarball и
 сверьте SHA256. [GitHub Releases](https://github.com/iskradevs/appsdk/releases)
 
 ```bash
 npm init -y
-npm install /path/to/iskra-apps-0.1.8.tgz
+npm install /path/to/iskra-apps-0.1.9.tgz
 npx iskra-app init --name my-app --path ./my-app --layout form --style iskra
 npx iskra-app check --path ./my-app
 npx iskra-app pack --path ./my-app --output ./my-app.zip --closed

@@ -1,21 +1,21 @@
 # Искра Apps SDK
 
 SDK и CLI `@iskra/apps` для создания приложений Искры на Node.js 24.15+ в ветке 24
-или Node.js 26.15+ в ветке 26 с npm 12.2.1. Включает TypeScript, проверку viewer
+или Node.js 26.15+ в ветке 26 с npm 12.2.3. Включает TypeScript, проверку viewer
 identity, служебный API, SQLite-примеры, оформление и сборку ZIP.
 
-Preview **0.1.8** включает Hono 5.0.1 и TypeScript 7.0.2.
+Preview **0.1.9** включает Hono 5.0.1 и TypeScript 7.0.2.
 Для вызова AppBridge по ручному API-ключу
 пересоберите и перепубликуйте целевое приложение с SDK 0.1.7 или новее.
 Пакет включает Node.js helper `@iskra/apps/deploy`.
 
-Возьмите проверенный tarball 0.1.8 или соберите его из ревизии, где
-`node/package.json` указывает версию 0.1.8. Когда выпуск опубликован, пакет и его
+Возьмите проверенный tarball 0.1.9 или соберите его из ревизии, где
+`node/package.json` указывает версию 0.1.9. Когда выпуск опубликован, пакет и его
 SHA256 доступны на странице релизов. [GitHub Releases](https://github.com/iskradevs/appsdk/releases)
 
 ```bash
 npm init -y
-npm install /path/to/iskra-apps-0.1.8.tgz
+npm install /path/to/iskra-apps-0.1.9.tgz
 npx iskra-app init --name my-app --path ./my-app --layout form --style iskra
 npx iskra-app check --path ./my-app
 npx iskra-app pack --path ./my-app --output ./my-app.zip --closed

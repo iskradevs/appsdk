@@ -1,12 +1,12 @@
 {
   "name": "@iskra/apps",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "SDK и CLI приложений Искры",
   "type": "module",
-  "packageManager": "npm@12.2.1",
+  "packageManager": "npm@12.2.3",
   "engines": {
     "node": "^24.15.0 || ^26.15.0",
-    "npm": "12.2.1"
+    "npm": "12.2.3"
   },
   "exports": {
     ".": {
@@ -48,7 +48,7 @@
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
     "esbuild": "0.28.2",
-    "hono": "5.0.1",
+    "hono": "5.0.2",
     "jose": "6.3.1",
     "typescript": "7.0.2",
     "yazl": "3.3.1",

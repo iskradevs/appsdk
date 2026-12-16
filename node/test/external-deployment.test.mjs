@@ -505,7 +505,9 @@ test("malformed status success retains HTTP metadata and requested identity", as
   assert.equal(http.requests.length, 1);
 });
 
-test("postacceptance body timeout stays probing with viewer URL and no activation claim", async () => {
+test("postacceptance body timeout stays probing with viewer URL and no activation claim", async (t) => {
+  // Reach the first poll even if the worker is descheduled during discovery or POST.
+  t.mock.timers.enable({ apis: ["Date"] });
   let calls = 0;
   const result = await publishApp(new Blob(["bundle"]), {
     apiUrl: "http://iskra.invalid",

@@ -7,8 +7,8 @@
 
 ## Подготовка
 
-Для Apps SDK 0.1.8 нужны Node.js 24.15+ в ветке 24 или Node.js 26.15+ в ветке 26,
-npm 12.2.1 и установка Искры с обязательными runtime и source ZIP в контракте
+Для Apps SDK 0.1.9 нужны Node.js 24.15+ в ветке 24 или Node.js 26.15+ в ветке 26,
+npm 12.2.3 и установка Искры с обязательными runtime и source ZIP в контракте
 публикации. В выбранной
 create/version operation в `GET /api/openapi.json` оба поля `bundle` и `source`
 обязательны и имеют тип binary.
@@ -18,7 +18,7 @@ create/version operation в `GET /api/openapi.json` оба поля `bundle` и 
 
 ```bash
 npm init -y
-npm install /path/to/iskra-apps-0.1.8.tgz
+npm install /path/to/iskra-apps-0.1.9.tgz
 ```
 
 Для вызова org API коллеги из приватного чата целевое приложение нужно
